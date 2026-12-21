@@ -67,6 +67,9 @@ use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use effects::EffectRenderer;
+
+mod effects;
 
 const RENDER_TARGET_FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
@@ -106,6 +109,7 @@ pub struct D3D11Renderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
+    effects: EffectRenderer,
     /// The viewport of the pass being drawn, with the current depth range.
     pass_viewport: D3D11_VIEWPORT,
     font_rendering_params: FontRenderingParams,
@@ -125,6 +129,8 @@ pub struct D3D11Renderer {
 struct PassTarget {
     render_target_view: Option<ID3D11RenderTargetView>,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
+    /// Window coordinates of the target's first pixel.
+    origin: [f32; 2],
     /// How many pixels the pass draws, from the first.
     size: [u32; 2],
 }
@@ -292,6 +298,8 @@ impl D3D11Renderer {
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectX render pipelines")?;
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
+        let effects =
+            EffectRenderer::new(&devices.device).context("Creating the effect renderer")?;
         let pass_viewport = resources.viewport;
 
         Ok(Self {
@@ -302,6 +310,7 @@ impl D3D11Renderer {
             globals,
             pipelines,
             direct_composition,
+            effects,
             pass_viewport,
             font_rendering_params,
             invalidate_devices,
@@ -487,6 +496,8 @@ impl D3D11Renderer {
             .context("Creating DirectXRenderPipelines")?;
 
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
+        let effects =
+            EffectRenderer::new(&devices.device).context("Recreating the effect renderer")?;
 
         self.atlas
             .handle_device_lost(&devices.device, &devices.device_context);
@@ -502,6 +513,7 @@ impl D3D11Renderer {
         self.globals = globals;
         self.pipelines = pipelines;
         self.direct_composition = direct_composition;
+        self.effects = effects;
         self.skip_draws = true;
         Ok(())
     }
@@ -527,10 +539,12 @@ impl D3D11Renderer {
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
+        self.begin_effects(scene)?;
+        self.render_effect_contents(scene)?;
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.pre_draw(&clear_color, depth_scale)?;
         let target = self.window_target()?;
-        self.draw_scene(scene, &target)?;
+        self.draw_scene(scene, scene, &target)?;
         self.discard_depth_buffer();
         Ok(())
     }
@@ -540,12 +554,14 @@ impl D3D11Renderer {
         Ok(PassTarget {
             render_target_view: resources.render_target_view.clone(),
             depth_stencil_view: resources.depth_stencil_view.clone(),
+            origin: [0.0, 0.0],
             size: [self.width, self.height],
         })
     }
 
-    /// Draws `scene` into `target`, whose depth buffer is cleared.
-    fn draw_scene(&mut self, scene: &Scene, target: &PassTarget) -> Result<()> {
+    /// Draws `scene`, which is `root` or what one of its effect layers holds,
+    /// into `target`, whose depth buffer is cleared.
+    fn draw_scene(&mut self, root: &Scene, scene: &Scene, target: &PassTarget) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.pass_viewport = target.viewport();
         self.restore_pass(target)?;
@@ -609,6 +625,7 @@ impl D3D11Renderer {
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
+                PrimitiveBatch::Effects(range) => self.draw_effects(root, &scene.effects[range]),
             }
             .with_context(|| {
                 format!(
@@ -2002,6 +2019,7 @@ pub(crate) mod shader_resources {
         MonochromeSprite,
         SubpixelSprite,
         PolychromeSprite,
+        EffectComposite,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -2045,6 +2063,12 @@ pub(crate) mod shader_resources {
             }
             (ShaderModule::PolychromeSprite, ShaderStage::Fragment) => {
                 compiled_shader!("polychrome_sprite_ps")
+            }
+            (ShaderModule::EffectComposite, ShaderStage::Vertex) => {
+                compiled_shader!("effect_composite_vs")
+            }
+            (ShaderModule::EffectComposite, ShaderStage::Fragment) => {
+                compiled_shader!("effect_composite_ps")
             }
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.

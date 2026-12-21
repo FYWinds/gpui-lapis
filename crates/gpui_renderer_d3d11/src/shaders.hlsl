@@ -1447,3 +1447,102 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }
+
+/*
+**
+**              Effect layers
+**
+*/
+
+// Layer textures hold premultiplied colors: drawing over a transparent target
+// leaves them so.
+Texture2D<float4> t_layer: register(t4);
+
+cbuffer CompositeParams: register(b2) {
+    // The quad to draw, in the layer's coordinates.
+    float4 composite_rect;
+    // From the layer's coordinates to the window's: rows of a 2x2 matrix, then
+    // a translation.
+    float4 composite_matrix;
+    float2 composite_translation;
+    float composite_opacity;
+    uint composite_has_clip;
+    float4 composite_content_mask;
+    // Where the layer's textures start, in the layer's coordinates, and the
+    // texture coordinates per layer pixel.
+    float2 composite_texture_origin;
+    float2 composite_sharp_scale;
+    float4 composite_clip_bounds;
+    float4 composite_clip_radii;
+    float4 composite_mask_line;
+    float4 composite_mask_offsets;
+    float4 composite_mask_alphas;
+    uint composite_mask_stop_count;
+    float3 composite_pad;
+};
+
+struct CompositeFragmentInput {
+    float4 position: SV_Position;
+    float2 local: TEXCOORD0;
+    float4 clip_distance: SV_ClipDistance;
+};
+
+CompositeFragmentInput effect_composite_vertex(uint vertex_id: SV_VertexID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    float2 local = composite_rect.xy + unit_vertex * composite_rect.zw;
+    float2 window = float2(dot(composite_matrix.xy, local), dot(composite_matrix.zw, local))
+        + composite_translation;
+    Bounds mask;
+    mask.origin = composite_content_mask.xy;
+    mask.size = composite_content_mask.zw;
+
+    CompositeFragmentInput output;
+    output.position = to_device_position_impl(window);
+    output.local = local;
+    output.clip_distance = distance_from_clip_rect_impl(window, mask);
+    return output;
+}
+
+float composite_clip_distance(float2 local) {
+    Bounds bounds;
+    bounds.origin = composite_clip_bounds.xy;
+    bounds.size = composite_clip_bounds.zw;
+    Corners radii;
+    radii.top_left = composite_clip_radii.x;
+    radii.top_right = composite_clip_radii.y;
+    radii.bottom_right = composite_clip_radii.z;
+    radii.bottom_left = composite_clip_radii.w;
+    return quad_sdf(local, bounds, radii);
+}
+
+float composite_coverage(float2 local) {
+    if (composite_has_clip == 0u) {
+        return 1.0;
+    }
+    return saturate(0.5 - composite_clip_distance(local));
+}
+
+float composite_mask(float2 local) {
+    if (composite_mask_stop_count == 0u) {
+        return 1.0;
+    }
+    float2 axis = composite_mask_line.zw - composite_mask_line.xy;
+    float t = dot(local - composite_mask_line.xy, axis) / max(dot(axis, axis), 1e-6);
+    float alpha = composite_mask_alphas.x;
+    [unroll] for (uint i = 1u; i < 4u; i++) {
+        if (i < composite_mask_stop_count && t > composite_mask_offsets[i - 1u]) {
+            float span = max(composite_mask_offsets[i] - composite_mask_offsets[i - 1u], 1e-6);
+            float progress = saturate((t - composite_mask_offsets[i - 1u]) / span);
+            alpha = lerp(composite_mask_alphas[i - 1u], composite_mask_alphas[i], progress);
+        }
+    }
+    return alpha;
+}
+
+float4 effect_composite_fragment(CompositeFragmentInput input): SV_Target {
+    float2 local = input.local;
+    float alpha = composite_opacity * composite_mask(local) * composite_coverage(local);
+
+    float2 texel = local - composite_texture_origin;
+    return t_layer.SampleLevel(s_sprite, texel * composite_sharp_scale, 0.0) * alpha;
+}

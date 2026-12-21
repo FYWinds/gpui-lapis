@@ -78,6 +78,7 @@ use uuid::Uuid;
 
 pub(crate) mod a11y;
 mod dispatch;
+mod effect;
 mod focus;
 mod native_view;
 mod prompts;
@@ -1475,6 +1476,9 @@ pub struct Window {
     element_offset_stack: Vec<Point<Pixels>>,
     element_opacity: f32,
     content_mask_stack: Vec<ContentMask<Pixels>>,
+    /// During prepaint inside an effect layer, the content mask the elements
+    /// will be painted with, which differs from the one that clips hitboxes.
+    layer_mask: Option<ContentMask<Pixels>>,
     requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
@@ -2693,6 +2697,7 @@ impl Window {
             rendered_entity_stack: Vec::new(),
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
+            layer_mask: None,
             element_opacity: 1.0,
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -4878,10 +4883,13 @@ impl Window {
     ) -> R {
         self.invalidator.debug_assert_paint_or_prepaint();
         if let Some(mask) = mask {
+            let layer_mask = self.layer_mask;
+            self.layer_mask = layer_mask.map(|layer_mask| layer_mask.intersect(&mask));
             let mask = mask.intersect(&self.content_mask());
             self.content_mask_stack.push(mask);
             let result = f(self);
             self.content_mask_stack.pop();
+            self.layer_mask = layer_mask;
             result
         } else {
             f(self)
@@ -5613,7 +5621,9 @@ impl Window {
     ) -> PreparedGlyphRun {
         if state.resolved_font != Some((font_id, font_size)) {
             state.resolved_font = Some((font_id, font_size));
+            // Subpixel glyphs leave a layer's alpha untouched, so layers get grayscale ones.
             state.subpixel_rendering = self.can_use_subpixel_rendering
+                && !self.next_frame.scene.in_effect()
                 && match self.text_rendering_mode.get() {
                     TextRenderingMode::PlatformDefault => self
                         .text_system()

@@ -1455,6 +1455,13 @@ impl WindowsWindowInner {
         if wparam.0 != self.resources.validation_number {
             return None;
         }
+        // This message can arrive while the renderer presents; the textures then
+        // stay until the window is hidden again.
+        if self.visibility() == WindowVisibility::Hidden
+            && let Ok(mut renderer) = self.state.renderer.try_borrow_mut()
+        {
+            renderer.release_effect_textures();
+        }
         self.report_visibility();
         Some(0)
     }
@@ -1658,6 +1665,7 @@ impl WindowsWindowInner {
         });
 
         self.state.callbacks.request_frame.set(Some(request_frame));
+        self.state.renderer.borrow_mut().trim_effect_textures();
         self.update_ime_enabled(handle);
         unsafe { ValidateRect(Some(handle), None).ok().log_err() };
 

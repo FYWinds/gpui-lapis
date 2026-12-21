@@ -28,6 +28,8 @@ enum ViewPaint {
 struct ViewCacheKey {
     bounds: Bounds<Pixels>,
     content_mask: ContentMask<Pixels>,
+    /// What clips the paint of a view inside an effect layer; `None` outside.
+    layer_mask: Option<ContentMask<Pixels>>,
     text_style: TextStyle,
     rem_size: Pixels,
     opacity: f32,
@@ -39,12 +41,14 @@ impl ViewCacheKey {
         let Self {
             bounds,
             content_mask,
+            layer_mask,
             text_style,
             rem_size,
             opacity,
         } = self;
         *bounds == other.bounds
             && *content_mask == other.content_mask
+            && *layer_mask == other.layer_mask
             && *text_style == other.text_style
             && *rem_size == other.rem_size
             && opacity.to_bits() == other.opacity.to_bits()
@@ -79,6 +83,7 @@ impl Window {
                     let cache_key = ViewCacheKey {
                         bounds,
                         content_mask: window.content_mask(),
+                        layer_mask: window.layer_mask,
                         text_style: window.text_style(),
                         rem_size: window.rem_size(),
                         opacity: window.element_opacity(),

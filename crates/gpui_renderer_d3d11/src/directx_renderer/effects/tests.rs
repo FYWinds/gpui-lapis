@@ -1,0 +1,122 @@
+use std::{cell::RefCell, rc::Rc, sync::Arc};
+
+use anyhow::Result;
+use gpui::{
+    AnyElement, BgraImage, Context, Corners, DevicePixels, Effect, HeadlessAppContext, IntoElement,
+    ParentElement as _, PlatformAtlas, PlatformHeadlessRenderer, Render, Scene, Size, Styled as _,
+    Window, WindowHandle, blue, div, px, red, size, with_effect,
+};
+
+use crate::D3D11HeadlessRenderer;
+
+/// Lets a test reach the renderer that draws its window.
+#[derive(Clone)]
+struct SharedRenderer(Rc<RefCell<D3D11HeadlessRenderer>>);
+
+impl PlatformHeadlessRenderer for SharedRenderer {
+    fn render_scene_to_image(
+        &mut self,
+        scene: &Scene,
+        size: Size<DevicePixels>,
+    ) -> Result<BgraImage> {
+        self.0.borrow_mut().render_scene_to_image(scene, size)
+    }
+
+    fn render_scene(&mut self, scene: &Scene, size: Size<DevicePixels>) -> Result<()> {
+        self.0.borrow_mut().render_scene(scene, size)
+    }
+
+    fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+        self.0.borrow().sprite_atlas()
+    }
+}
+
+type Build = Box<dyn Fn() -> AnyElement>;
+
+struct Root(Build);
+
+impl Render for Root {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        (self.0)()
+    }
+}
+
+struct Stage {
+    cx: HeadlessAppContext,
+    window: WindowHandle<Root>,
+}
+
+impl Stage {
+    /// A window of 100 by 100 logical pixels.
+    fn new() -> Self {
+        let shared = SharedRenderer(Rc::new(RefCell::new(
+            D3D11HeadlessRenderer::new().expect("a D3D11 device"),
+        )));
+        let mut cx = HeadlessAppContext::with_platform(
+            Arc::new(gpui::NoopTextSystem::new()),
+            Arc::new(()),
+            move || Ok(Some(Box::new(shared.clone()))),
+        );
+        let window = cx
+            .open_window(size(px(100.), px(100.)), |_, cx| {
+                gpui::AppContext::new(cx, |_| Root(Box::new(|| div().into_any_element())))
+            })
+            .expect("a window");
+        Self { cx, window }
+    }
+
+    fn draw(&mut self, build: impl Fn() -> AnyElement + 'static) -> BgraImage {
+        self.cx
+            .update_window(self.window.into(), |root, window, cx| {
+                root.downcast::<Root>()
+                    .expect("the root view")
+                    .update(cx, |root, _| root.0 = Box::new(build));
+                window.draw(cx).clear(cx);
+            })
+            .expect("the window draws");
+        self.cx
+            .capture_screenshot(self.window.into())
+            .expect("a screenshot")
+    }
+}
+
+/// The color at `x`, `y` in logical pixels, as RGB.
+fn pixel(image: &BgraImage, x: f32, y: f32) -> [u8; 3] {
+    let scale = image.size().width.0 as f32 / 100.0;
+    let index = ((y * scale) as usize * image.size().width.0 as usize + (x * scale) as usize) * 4;
+    let [b, g, r, _] = image.as_bytes()[index..index + 4] else {
+        panic!("{x}, {y} is outside the image");
+    };
+    [r, g, b]
+}
+
+const RED: [u8; 3] = [255, 0, 0];
+const BLUE: [u8; 3] = [0, 0, 255];
+
+/// Draws `capsule` over red and checks that it is a blue capsule.
+fn assert_capsule(capsule: impl Fn() -> AnyElement + 'static) {
+    let image = Stage::new().draw(move || {
+        let bounds = div()
+            .absolute()
+            .left(px(10.))
+            .top(px(30.))
+            .w(px(80.))
+            .h(px(40.));
+        div()
+            .size_full()
+            .bg(red())
+            .child(bounds.child(capsule()))
+            .into_any_element()
+    });
+    assert_eq!(pixel(&image, 50., 50.), BLUE, "center");
+    assert_eq!(pixel(&image, 13., 50.), BLUE, "end");
+    assert_eq!(pixel(&image, 12., 32.), RED, "corner");
+}
+
+#[test]
+fn oversized_clip_radii_make_a_capsule() {
+    assert_capsule(|| {
+        let effect = Effect::new().clip(Corners::all(px(9999.)));
+        with_effect(div().size_full().bg(blue()), effect).into_any_element()
+    });
+}

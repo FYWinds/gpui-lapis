@@ -113,6 +113,26 @@ impl GraphicsRenderer {
         }
     }
 
+    /// Drops effect textures that are no longer used.
+    pub(crate) fn trim_effect_textures(&mut self) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.trim_effect_textures(),
+            #[cfg(test)]
+            Self::Unrendered => {}
+        }
+    }
+
+    /// Drops all effect textures while the window can't be seen.
+    pub(crate) fn release_effect_textures(&mut self) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.release_effect_textures(),
+            #[cfg(test)]
+            Self::Unrendered => {}
+        }
+    }
+
     #[cfg(feature = "test-support")]
     pub(crate) fn render_to_image(
         &mut self,

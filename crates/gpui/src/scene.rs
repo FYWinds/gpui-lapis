@@ -2,14 +2,16 @@
 #![cfg_attr(windows, allow(dead_code))]
 
 mod bounds_tree;
+mod effect;
 
 use bounds_tree::BoundsTree;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, Hsla, Path, PathCurve, PathTile,
-    Pixels, Point, ScaledPixels, TimedTransformation, TransformationMatrix, path::PathTiles,
+    AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, EffectContent, EffectLayer,
+    Hsla, PaintEffect, Path, PathCurve, PathTile, Pixels, Point, ScaledPixels, TimedTransformation,
+    TransformationMatrix, path::PathTiles,
 };
 use smallvec::SmallVec;
 use std::{
@@ -93,7 +95,14 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
+    pub effects: Vec<EffectLayer>,
     animations: Vec<SpriteAnimation>,
+    /// Effect layers of the frame, kept by its root scene.
+    effect_contents: Vec<EffectContent>,
+    /// Effect layers being painted, innermost last.
+    open_effects: Vec<EffectContent>,
+    /// What the primitives inserted into this scene cover.
+    content_bounds: Bounds<ScaledPixels>,
 }
 
 #[expect(missing_docs)]
@@ -112,7 +121,11 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.native_views.clear();
+        self.effects.clear();
         self.animations.clear();
+        self.effect_contents.clear();
+        self.open_effects.clear();
+        self.content_bounds = Bounds::default();
     }
 
     /// Inserts a sprite that [`Self::advance_animations`] keeps moving. The
@@ -122,6 +135,11 @@ impl Scene {
         mut sprite: MonochromeSprite,
         mut animation: SpriteAnimation,
     ) {
+        if self.in_effect() {
+            // Effect layers are drawn from scenes that don't animate.
+            self.try_insert_primitive(sprite.into());
+            return;
+        }
         sprite.animation = SpriteAnimationId(self.animations.len() as u32);
         animation.base_color = sprite.color;
         if self.try_insert_primitive(sprite.into()) {
@@ -162,6 +180,11 @@ impl Scene {
     }
 
     pub fn push_layer(&mut self) {
+        if self.in_effect() {
+            self.paint_operations.push(PaintOperation::StartLayer(None));
+            self.innermost().push_layer();
+            return;
+        }
         self.layer_stack.push(self.layers.len());
         self.layers.push_back(Layer {
             start: self.paint_operations.len(),
@@ -175,6 +198,11 @@ impl Scene {
     }
 
     pub fn pop_layer(&mut self) {
+        if self.in_effect() {
+            self.paint_operations.push(PaintOperation::EndLayer);
+            self.innermost().pop_layer();
+            return;
+        }
         let layer = self.layer_stack.pop().map(|index| &self.layers[index]);
         // A layer whose primitives fill everything after its start has no
         // nested layers, so replaying it can insert them all with these bounds.
@@ -272,10 +300,19 @@ impl Scene {
 
     /// Returns whether the primitive was kept, rather than clipped away.
     fn try_insert_primitive(&mut self, primitive: Primitive) -> bool {
+        if self.in_effect() {
+            let kept = self.innermost().try_insert_primitive(primitive.clone());
+            if kept {
+                self.paint_operations
+                    .push(PaintOperation::Primitive(primitive));
+            }
+            return kept;
+        }
         let clipped_bounds = primitive.clipped_bounds();
         if clipped_bounds.is_empty() {
             return false;
         }
+        self.content_bounds = self.content_bounds.join(&clipped_bounds);
 
         let kind = primitive.kind();
         if let Some(&layer) = self.layer_stack.last() {
@@ -332,6 +369,7 @@ impl Scene {
                 order,
                 ..*native_view
             }),
+            Primitive::Effect(effect) => self.effects.push(EffectLayer { order, ..*effect }),
         }
     }
 
@@ -340,6 +378,14 @@ impl Scene {
         self.paint_operations.reserve(operations.len());
         while let [operation, rest @ ..] = operations {
             match operation {
+                PaintOperation::PushEffect(effect) => {
+                    self.push_effect(effect.clone());
+                    operations = rest;
+                }
+                PaintOperation::Primitive(Primitive::Effect(_)) => {
+                    self.pop_effect();
+                    operations = rest;
+                }
                 PaintOperation::Primitive(primitive) => {
                     // Animation ids index the scene they were inserted into.
                     if let Primitive::MonochromeSprite(sprite) = primitive
@@ -378,7 +424,7 @@ impl Scene {
         operations: &[PaintOperation],
         prev_animations: &[SpriteAnimation],
     ) -> Option<usize> {
-        if !self.layer_stack.is_empty() {
+        if !self.layer_stack.is_empty() || self.in_effect() {
             return None;
         }
         let [PaintOperation::StartLayer(Some(layer_bounds)), body @ ..] = operations else {
@@ -432,6 +478,7 @@ impl Scene {
         self.surfaces.sort_by_key(|surface| surface.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
+        self.effects.sort_by_key(|effect| effect.order);
         self.keep_first_painted_native_views();
 
         // Sorting moved the sprites, so animations learn where theirs ended up.
@@ -499,6 +546,8 @@ impl Scene {
             surfaces_iter: self.surfaces.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
+            effects_start: 0,
+            effects_iter: self.effects.iter().peekable(),
         }
     }
 }
@@ -573,6 +622,7 @@ enum PrimitiveKind {
     PolychromeSprite,
     Surface,
     NativeView,
+    Effect,
 }
 
 impl PrimitiveKind {
@@ -592,7 +642,8 @@ impl PrimitiveKind {
             | Self::Path
             | Self::Underline
             | Self::Surface
-            | Self::NativeView) => kind,
+            | Self::NativeView
+            | Self::Effect) => kind,
         }
     }
 }
@@ -603,6 +654,9 @@ pub(crate) enum PaintOperation {
     /// Carries the layer's bounds once it's known to have no nested layers.
     StartLayer(Option<LayerBounds>),
     EndLayer,
+    /// Starts an effect layer, which the layer's `Primitive::Effect` ends.
+    /// Shared, as it is several times the size of the other operations.
+    PushEffect(Rc<PaintEffect>),
 }
 
 #[derive(Clone)]
@@ -624,6 +678,7 @@ pub enum Primitive {
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
     NativeView(PaintNativeView),
+    Effect(EffectLayer),
 }
 
 #[expect(missing_docs)]
@@ -639,6 +694,7 @@ impl Primitive {
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
+            Primitive::Effect(_) => PrimitiveKind::Effect,
         }
     }
 
@@ -653,6 +709,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
+            Primitive::Effect(effect) => &effect.bounds,
         }
     }
 
@@ -666,7 +723,8 @@ impl Primitive {
             | Primitive::Underline(_)
             | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
-            | Primitive::NativeView(_) => TransformationMatrix::unit(),
+            | Primitive::NativeView(_)
+            | Primitive::Effect(_) => TransformationMatrix::unit(),
         }
     }
 
@@ -687,6 +745,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
+            Primitive::Effect(effect) => &effect.content_mask,
         }
     }
 }
@@ -717,6 +776,8 @@ struct BatchIterator<'a> {
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
+    effects_start: usize,
+    effects_iter: Peekable<slice::Iter<'a, EffectLayer>>,
 }
 
 impl<'a> Iterator for BatchIterator<'a> {
@@ -758,6 +819,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                     .peek()
                     .map(|native_view| native_view.order),
                 PrimitiveKind::NativeView,
+            ),
+            (
+                self.effects_iter.peek().map(|effect| effect.order),
+                PrimitiveKind::Effect,
             ),
         ];
         orders_and_kinds.sort_by_key(|(order, kind)| (order.unwrap_or(u32::MAX), *kind));
@@ -920,6 +985,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                     native_views_start..native_views_end,
                 ))
             }
+            PrimitiveKind::Effect => {
+                let effects_start = self.effects_start;
+                let mut effects_end = effects_start + 1;
+                self.effects_iter.next();
+                while self
+                    .effects_iter
+                    .next_if(|effect| (effect.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    effects_end += 1;
+                }
+                self.effects_start = effects_end;
+                Some(PrimitiveBatch::Effects(effects_start..effects_end))
+            }
         }
     }
 }
@@ -953,6 +1032,8 @@ pub enum PrimitiveBatch {
     },
     Surfaces(Range<usize>),
     NativeViews(Range<usize>),
+    /// Effect layers to composite, in [`Scene::effects`].
+    Effects(Range<usize>),
 }
 
 impl PrimitiveBatch {
@@ -986,6 +1067,7 @@ impl PrimitiveBatch {
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
+            Self::Effects(range) => format!("effect layers ({})", range.len()),
         }
     }
 }
@@ -1369,7 +1451,9 @@ mod tests {
             .iter()
             .filter_map(|operation| match operation {
                 PaintOperation::StartLayer(bounds) => Some(bounds.is_some()),
-                PaintOperation::Primitive(_) | PaintOperation::EndLayer => None,
+                PaintOperation::Primitive(_)
+                | PaintOperation::EndLayer
+                | PaintOperation::PushEffect(_) => None,
             })
             .collect()
     }
