@@ -1292,6 +1292,10 @@ impl PlatformWindow for WindowsWindow {
             .log_err();
     }
 
+    fn take_backdrop_readings(&self) -> Vec<(ProbeId, f32)> {
+        self.state.renderer.borrow_mut().take_backdrop_readings()
+    }
+
     #[cfg(feature = "test-support")]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
         self.state

@@ -2,13 +2,13 @@ use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, Backdrop, BgraImage, Bounds, Context, Corners, DevicePixels, Effect, GlassShape,
-    GlassShapes, HeadlessAppContext, IntoElement, ParentElement as _, PlatformAtlas,
+    AnyElement, Backdrop, BackdropProbe, BgraImage, Bounds, Context, Corners, DevicePixels, Effect,
+    GlassShape, GlassShapes, HeadlessAppContext, IntoElement, ParentElement as _, PlatformAtlas,
     PlatformHeadlessRenderer, Render, Scene, Size, Styled as _, Window, WindowHandle, blue, div,
-    point, px, red, size, with_effect,
+    hsla, point, px, red, size, with_effect,
 };
 
-use super::POOL_IDLE_LIFETIME;
+use super::{POOL_IDLE_LIFETIME, PROBE_READBACKS};
 use crate::D3D11HeadlessRenderer;
 
 /// Lets a test reach the renderer that draws its window.
@@ -231,4 +231,34 @@ fn textures_stay_until_frames_stop_using_them() {
     assert!(!pool.textures.is_empty());
     assert!(pool.trim(later));
     assert!(pool.textures.is_empty());
+}
+
+#[test]
+fn last_frame_is_measured_when_no_frame_follows() {
+    let probe = BackdropProbe::new();
+    let id = probe.id();
+    let mut stage = Stage::new();
+    // More frames than there are readbacks, none of them read meanwhile.
+    let levels = [0.1, 0.3, 0.5, 0.7, 0.9];
+    for level in levels {
+        stage.draw(move || {
+            let glass = Effect::new().backdrop(Backdrop {
+                probe: Some(id),
+                ..Backdrop::default()
+            });
+            div()
+                .size_full()
+                .bg(hsla(0., 0., level, 1.))
+                .child(with_effect(div().size_full(), glass))
+                .into_any_element()
+        });
+    }
+    // Taking the screenshot waited for the GPU.
+    let mut renderer = stage.renderer.0.borrow_mut();
+    let readings = renderer.renderer().take_backdrop_readings();
+    assert_eq!(readings.len(), PROBE_READBACKS);
+    let (last, luminance) = readings[PROBE_READBACKS - 1];
+    assert_eq!(last, id);
+    assert!((luminance - 0.9).abs() < 0.01, "{luminance}");
+    assert!(renderer.renderer().take_backdrop_readings().is_empty());
 }

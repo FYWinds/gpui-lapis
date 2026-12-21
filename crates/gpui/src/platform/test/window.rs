@@ -1,7 +1,7 @@
 use crate::{
     AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
     HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
-    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point,
+    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point, ProbeId,
     PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
     WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets,
     WindowParams, WindowVisibility,
@@ -57,6 +57,7 @@ pub(crate) struct TestWindowState {
     frame_wake_count: Rc<Cell<usize>>,
     frame_scheduled: bool,
     frame_callback_pending: bool,
+    backdrop_readings: Vec<(ProbeId, f32)>,
     input_handler: Option<PlatformInputHandler>,
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
@@ -157,6 +158,7 @@ impl TestWindow {
             frame_wake_count: Rc::new(Cell::new(0)),
             frame_scheduled: false,
             frame_callback_pending: false,
+            backdrop_readings: Vec::new(),
             input_handler: None,
             text_input_configurations: Vec::new(),
             text_input_state_changes: Vec::new(),
@@ -376,6 +378,12 @@ impl TestWindow {
         drop(lock);
         callback(options);
         self.0.lock().request_frame_callback = Some(callback);
+    }
+
+    /// Has the next frame request find that the GPU measured `luminance` for `probe`.
+    #[cfg(test)]
+    pub(crate) fn simulate_backdrop_reading(&self, probe: ProbeId, luminance: f32) {
+        self.0.lock().backdrop_readings.push((probe, luminance));
     }
 
     pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
@@ -800,6 +808,10 @@ impl PlatformWindow for TestWindow {
         if let Some(renderer) = &mut state.renderer {
             renderer.render_scene(scene, device_size).warn_on_err();
         }
+    }
+
+    fn take_backdrop_readings(&self) -> Vec<(ProbeId, f32)> {
+        std::mem::take(&mut self.0.lock().backdrop_readings)
     }
 
     fn sprite_atlas(&self) -> sync::Arc<dyn crate::PlatformAtlas> {

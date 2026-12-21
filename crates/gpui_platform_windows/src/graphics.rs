@@ -1,7 +1,9 @@
 use std::sync::Arc;
 
 use anyhow::Result;
-use gpui::{DevicePixels, GpuSpecs, PlatformAtlas, Scene, Size, WindowBackgroundAppearance};
+use gpui::{
+    DevicePixels, GpuSpecs, PlatformAtlas, ProbeId, Scene, Size, WindowBackgroundAppearance,
+};
 use windows::Win32::Foundation::HWND;
 
 pub(crate) const WINDOWING_REQUIRES_D3D11: &str = "Windows windowing requires the `d3d11` feature";
@@ -110,6 +112,15 @@ impl GraphicsRenderer {
             Self::D3D11(ref mut renderer) => renderer.draw(_scene, _background),
             #[cfg(test)]
             Self::Unrendered => Ok(()),
+        }
+    }
+
+    pub(crate) fn take_backdrop_readings(&mut self) -> Vec<(ProbeId, f32)> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.take_backdrop_readings(),
+            #[cfg(test)]
+            Self::Unrendered => Vec::new(),
         }
     }
 

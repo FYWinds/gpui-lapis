@@ -1,4 +1,7 @@
-use crate::{Bounds, ContentMask, Effect, PaintEffect, Pixels, Window, point, px};
+use crate::{
+    App, Bounds, ContentMask, Effect, EntityId, PaintEffect, Pixels, Window,
+    effect::record_backdrop_luminance, point, px,
+};
 
 /// What a layer's subtree is clipped to grows to a multiple of this, so that
 /// cached views in a layer whose effect is animated are rarely repainted.
@@ -96,14 +99,31 @@ impl Window {
         self.element_opacity = opacity;
         result
     }
+
+    /// The view being drawn, if a frame is.
+    pub(crate) fn drawn_view(&self) -> Option<EntityId> {
+        self.rendered_entity_stack.last().copied()
+    }
+
+    /// Takes what the GPU has measured for backdrop probes since the last call
+    /// and redraws the views that read a measurement that moved.
+    pub(super) fn follow_backdrop_probes(&mut self, cx: &mut App) {
+        for (probe, luminance) in self.platform_window.take_backdrop_readings() {
+            for view in record_backdrop_luminance(probe, luminance) {
+                cx.notify(view);
+            }
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::rc::Rc;
+
     use crate::{
-        AppContext as _, Context, Effect, Entity, IntoElement, ParentElement as _, Render,
-        StyleRefinement, Styled as _, TestAppContext, Window, WindowHandle, div, px, red, size,
-        with_effect,
+        AppContext as _, BackdropProbe, Context, Effect, Entity, IntoElement, ParentElement as _,
+        Render, RequestFrameOptions, StyleRefinement, Styled as _, TestAppContext, Window,
+        WindowHandle, div, px, red, size, with_effect,
     };
 
     /// Counts how often it is rendered. Holds a quad far to the right.
@@ -262,5 +282,68 @@ mod tests {
         assert_eq!(nesting, [(1, vec![]), (2, vec![0])]);
         assert_eq!(frames[1], frames[0]);
         assert_eq!(frames[2], frames[0]);
+    }
+
+    #[gpui::test]
+    fn moved_probe_redraws_only_the_views_that_read_it(cx: &mut TestAppContext) {
+        struct Reader {
+            probe: Option<Rc<BackdropProbe>>,
+            seen: Vec<Option<f32>>,
+        }
+
+        impl Render for Reader {
+            fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let probe = self.probe.as_ref();
+                self.seen
+                    .push(probe.and_then(|probe| probe.luminance(window)));
+                div()
+            }
+        }
+
+        struct Both([Entity<Reader>; 2]);
+
+        impl Render for Both {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let cached = |view: &Entity<Reader>| {
+                    view.clone()
+                        .cached(StyleRefinement::default().size(px(10.)))
+                };
+                div().children(self.0.each_ref().map(cached))
+            }
+        }
+
+        let probe = Rc::new(BackdropProbe::new());
+        let id = probe.id();
+        let views = [Some(probe), None].map(|probe| {
+            cx.new(|_| Reader {
+                probe,
+                seen: Vec::new(),
+            })
+        });
+        let window = cx.add_window({
+            let views = views.clone();
+            |_, _| Both(views)
+        });
+        let platform = cx.test_window(window.into());
+        platform.simulate_active_status_change(true);
+        let frame = |reading: Option<f32>| {
+            if let Some(luminance) = reading {
+                platform.simulate_backdrop_reading(id, luminance);
+            }
+            platform.simulate_frame_request(RequestFrameOptions::default());
+        };
+        // Draws the activated window.
+        frame(None);
+        for view in &views {
+            view.update(cx, |view, _| view.seen.clear());
+        }
+        // A reading arrives with a frame request that has nothing to draw, and
+        // the request after it draws. One within 0.01 of the last is ignored.
+        for reading in [Some(0.4), None, Some(0.405), None, Some(0.8), None, None] {
+            frame(reading);
+        }
+        let seen = views.map(|view| view.read_with(cx, |view, _| view.seen.clone()));
+        assert_eq!(seen[0], [Some(0.4), Some(0.8)]);
+        assert_eq!(seen[1], []);
     }
 }

@@ -2,12 +2,19 @@
 //! a blur, a glow, a rounded clip, a gradient mask, group opacity, a blend mode,
 //! a blurred backdrop and a transform.
 
-use std::rc::Rc;
+use std::{
+    collections::HashMap,
+    rc::Rc,
+    sync::{
+        LazyLock, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use crate::{
     AbsoluteLength, AnyElement, App, Bounds, ContentMask, Corners, DefiniteLength, DrawOrder,
-    Element, ElementId, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Pixels,
-    Point, Radians, ScaledPixels, TransformationMatrix, Window, point, relative, size,
+    Element, ElementId, EntityId, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
+    Pixels, Point, Radians, ScaledPixels, TransformationMatrix, Window, point, relative, size,
 };
 
 /// The most stops a [`LinearMask`] has.
@@ -234,6 +241,7 @@ impl Effect {
                         radius: touch.radius.scale(scale_factor),
                         strength: touch.strength,
                     }),
+                    probe: backdrop.probe,
                     noise: backdrop.noise,
                 }
             }),
@@ -375,6 +383,8 @@ pub struct Backdrop {
     pub shadow: Option<BackdropShadow>,
     /// Light spreading from a point, as when the glass is pressed.
     pub touch: Option<Touch>,
+    /// Measures how light what is behind is; see [`BackdropProbe`].
+    pub probe: Option<ProbeId>,
     /// Amplitude of a fixed per-pixel noise, in color units: 0.004 is one
     /// step of an 8-bit channel.
     pub noise: f32,
@@ -397,6 +407,7 @@ impl Default for Backdrop {
             bleed: None,
             shadow: None,
             touch: None,
+            probe: None,
             noise: 0.0,
         }
     }
@@ -555,6 +566,94 @@ impl GlassShapes {
     }
 }
 
+/// Names a [`BackdropProbe`] in a [`Backdrop`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ProbeId(u64);
+
+/// The last measurement of each live probe.
+static PROBES: LazyLock<Mutex<HashMap<ProbeId, ProbeReading>>> = LazyLock::new(Default::default);
+static NEXT_PROBE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Default)]
+struct ProbeReading {
+    luminance: Option<f32>,
+    /// The views that read the luminance since it last changed.
+    readers: Vec<EntityId>,
+}
+
+/// Measures how light what is behind a [`Backdrop`] is. The renderer averages
+/// the blurred backdrop when it draws a frame, and the mean arrives a frame or
+/// two later, without waiting for the GPU. When it moved, the views that read
+/// it draw again, so the app can recolor what is on the glass. A still frame
+/// stays still.
+#[derive(Debug)]
+pub struct BackdropProbe {
+    id: ProbeId,
+}
+
+impl BackdropProbe {
+    /// A probe that has measured nothing yet.
+    pub fn new() -> Self {
+        let id = ProbeId(NEXT_PROBE.fetch_add(1, Ordering::Relaxed));
+        PROBES
+            .lock()
+            .expect("probe registry poisoned")
+            .insert(id, ProbeReading::default());
+        Self { id }
+    }
+
+    /// What to put in [`Backdrop::probe`].
+    pub fn id(&self) -> ProbeId {
+        self.id
+    }
+
+    /// The last measured mean luminance behind the material, from 0 to 1
+    /// (Rec. 709 weights on sRGB values). The view being drawn in `window`
+    /// draws again when it moves.
+    pub fn luminance(&self, window: &Window) -> Option<f32> {
+        let mut probes = PROBES.lock().expect("probe registry poisoned");
+        let reading = probes.get_mut(&self.id)?;
+        if let Some(view) = window.drawn_view()
+            && !reading.readers.contains(&view)
+        {
+            reading.readers.push(view);
+        }
+        reading.luminance
+    }
+}
+
+impl Default for BackdropProbe {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for BackdropProbe {
+    fn drop(&mut self) {
+        PROBES
+            .lock()
+            .expect("probe registry poisoned")
+            .remove(&self.id);
+    }
+}
+
+/// Records a renderer's measurement for `id`. When it moved by more than 0.01
+/// since the value last kept, returns the views that have to draw again.
+pub(crate) fn record_backdrop_luminance(id: ProbeId, luminance: f32) -> Vec<EntityId> {
+    let mut probes = PROBES.lock().expect("probe registry poisoned");
+    let Some(reading) = probes.get_mut(&id) else {
+        return Vec::new();
+    };
+    if reading
+        .luminance
+        .is_some_and(|kept| (kept - luminance).abs() <= 0.01)
+    {
+        return Vec::new();
+    }
+    reading.luminance = Some(luminance);
+    std::mem::take(&mut reading.readers)
+}
+
 /// How a layer's colors combine with what is behind it, as in CSS
 /// `mix-blend-mode`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -663,6 +762,7 @@ pub struct PaintBackdrop {
     pub bleed: Option<PaintBleed>,
     pub shadow: Option<PaintBackdropShadow>,
     pub touch: Option<PaintTouch>,
+    pub probe: Option<ProbeId>,
     pub noise: f32,
 }
 

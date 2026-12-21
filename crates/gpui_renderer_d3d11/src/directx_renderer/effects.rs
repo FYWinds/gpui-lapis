@@ -8,6 +8,7 @@
 //! pixels at that point.
 
 use std::{
+    collections::VecDeque,
     ops::Range,
     slice,
     time::{Duration, Instant},
@@ -15,7 +16,7 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    BlendMode, Bounds, EffectContent, EffectLayer, MAX_GLASS_SHAPES, PaintBackdrop, Rgba,
+    BlendMode, Bounds, EffectContent, EffectLayer, MAX_GLASS_SHAPES, PaintBackdrop, ProbeId, Rgba,
     ScaledPixels, Scene, quad_depth_scale,
 };
 use windows::{
@@ -25,14 +26,16 @@ use windows::{
             D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
             D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
             D3D11_BLEND_ZERO, D3D11_BOX, D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL,
-            D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
-            ID3D11BlendState, ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView,
-            ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
-            ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
+            D3D11_CPU_ACCESS_READ, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_MAP_FLAG_DO_NOT_WAIT,
+            D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
+            D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer,
+            ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
+            ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
+            ID3D11VertexShader,
         },
         Dxgi::{
             Common::{DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC},
-            IDXGIDevice3,
+            DXGI_ERROR_WAS_STILL_DRAWING, IDXGIDevice3,
         },
     },
     core::Interface,
@@ -72,6 +75,11 @@ const SMOOTH_EDGE: u32 = 8;
 // `BlurParams::mode`, as in shaders.hlsl.
 const BLUR_GAUSSIAN: u32 = 0;
 const BLUR_DOWNSAMPLE: u32 = 1;
+const BLUR_PROBE: u32 = 2;
+/// Backdrop probes measured in a frame; more are ignored.
+const PROBE_SLOTS: usize = 16;
+/// Measured frames whose readings may be on their way from the GPU at a time.
+const PROBE_READBACKS: usize = 3;
 
 impl PassTarget {
     /// The window coordinates the target covers.
@@ -146,6 +154,111 @@ pub(super) struct EffectRenderer {
     pool: TexturePool,
     /// The textures of each effect content of the frame.
     layers: Vec<Option<PreparedLayer>>,
+    probes: Probes,
+}
+
+/// Backdrop probes. Each measures into one pixel of a row, which is copied at
+/// the end of the frame to a texture the CPU reads once the GPU got there.
+#[derive(Default)]
+struct Probes {
+    row: Option<ProbeRow>,
+    /// The frame's probes, by pixel.
+    ids: Vec<ProbeId>,
+    /// Copies the GPU may still be working on, oldest first.
+    pending: VecDeque<ProbeReadback>,
+    free: Vec<ProbeReadback>,
+}
+
+struct ProbeRow {
+    texture: ID3D11Texture2D,
+    view: ID3D11RenderTargetView,
+}
+
+struct ProbeReadback {
+    staging: ID3D11Texture2D,
+    /// The probes measured, by pixel.
+    ids: Vec<ProbeId>,
+}
+
+const PROBE_ROW_DESC: D3D11_TEXTURE2D_DESC = D3D11_TEXTURE2D_DESC {
+    Width: PROBE_SLOTS as u32,
+    Height: 1,
+    MipLevels: 1,
+    ArraySize: 1,
+    Format: RENDER_TARGET_FORMAT,
+    SampleDesc: DXGI_SAMPLE_DESC {
+        Count: 1,
+        Quality: 0,
+    },
+    Usage: D3D11_USAGE_DEFAULT,
+    BindFlags: D3D11_BIND_RENDER_TARGET.0 as u32,
+    CPUAccessFlags: 0,
+    MiscFlags: 0,
+};
+
+impl ProbeRow {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let mut texture = None;
+        let mut view = None;
+        // SAFETY: the description is valid, and the calls only write to the
+        // options passed to them.
+        unsafe {
+            device.CreateTexture2D(&PROBE_ROW_DESC, None, Some(&mut texture))?;
+            let texture = texture.as_ref().context("creating the probe texture")?;
+            device.CreateRenderTargetView(texture, None, Some(&mut view))?;
+        }
+        Ok(Self {
+            texture: texture.context("creating the probe texture")?,
+            view: view.context("creating the probe view")?,
+        })
+    }
+}
+
+impl ProbeReadback {
+    fn new(device: &ID3D11Device) -> Result<Self> {
+        let desc = D3D11_TEXTURE2D_DESC {
+            Usage: D3D11_USAGE_STAGING,
+            BindFlags: 0,
+            CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+            ..PROBE_ROW_DESC
+        };
+        let mut staging = None;
+        // SAFETY: as in `ProbeRow::new`.
+        unsafe { device.CreateTexture2D(&desc, None, Some(&mut staging))? };
+        Ok(Self {
+            staging: staging.context("creating a probe staging texture")?,
+            ids: Vec::new(),
+        })
+    }
+
+    /// The measurements, or `None` while the GPU isn't done with them.
+    fn read(&self, context: &ID3D11DeviceContext) -> Result<Option<[f32; PROBE_SLOTS]>> {
+        let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
+        // SAFETY: `staging` is a staging texture that isn't mapped.
+        let result = unsafe {
+            context.Map(
+                &self.staging,
+                0,
+                D3D11_MAP_READ,
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32,
+                Some(&mut mapped),
+            )
+        };
+        match result {
+            Err(error) if error.code() == DXGI_ERROR_WAS_STILL_DRAWING => return Ok(None),
+            result => result.context("reading backdrop probes")?,
+        }
+        // SAFETY: the mapping holds a row of `PROBE_SLOTS` four byte pixels
+        // until it is unmapped.
+        let luminances = unsafe {
+            let pixels = &*mapped.pData.cast::<[[u8; 4]; PROBE_SLOTS]>();
+            // All three color channels hold the luminance.
+            let luminances = pixels.map(|pixel| f32::from(pixel[1]) / 255.0);
+            context.Unmap(&self.staging, 0);
+            luminances
+        };
+        Ok(Some(luminances))
+    }
 }
 
 /// An effect layer's textures, by pool index.
@@ -207,6 +320,7 @@ impl EffectRenderer {
             depth_test: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?,
             pool: TexturePool::default(),
             layers: Vec::new(),
+            probes: Probes::default(),
         })
     }
 }
@@ -243,6 +357,7 @@ impl D3D11Renderer {
         self.effects
             .layers
             .resize(root.effect_contents().len(), None);
+        self.effects.probes.ids.clear();
         Ok(())
     }
 
@@ -324,6 +439,9 @@ impl D3D11Renderer {
                 let read = effect.transformed_bounds().dilate(backdrop.read_spread());
                 let edge_sigma = backdrop.edge_blur.map(|blur| blur.0);
                 if let Some(copy) = self.read_backdrop(target, read, backdrop.blur.0, edge_sigma)? {
+                    if let Some(id) = backdrop.probe {
+                        self.measure_probe(id, &copy, effect.transformed_bounds(), target)?;
+                    }
                     let pool = &self.effects.pool;
                     let mut params = CompositeParams::new(layer, content);
                     params.mode = COMPOSITE_BACKDROP;
@@ -482,6 +600,113 @@ impl D3D11Renderer {
         if let Some(edge) = backdrop.edge {
             self.effects.pool.release(edge.texture);
         }
+    }
+
+    /// Measures the mean luminance of `backdrop` under `bounds` into the
+    /// frame's next probe pixel.
+    fn measure_probe(
+        &mut self,
+        id: ProbeId,
+        backdrop: &Backdrop,
+        bounds: Bounds<ScaledPixels>,
+        target: &PassTarget,
+    ) -> Result<()> {
+        let slot = self.effects.probes.ids.len();
+        if slot >= PROBE_SLOTS {
+            return Ok(());
+        }
+        let view = match &self.effects.probes.row {
+            Some(row) => row.view.clone(),
+            None => {
+                let devices = self.devices.as_ref().context("devices missing")?;
+                let row = ProbeRow::new(&devices.device)?;
+                self.effects.probes.row.insert(row).view.clone()
+            }
+        };
+        let image = &backdrop.image;
+        let [width, height] = self.effects.pool.size(image.texture);
+        let scale = [
+            1.0 / (width as f32 * image.downscale),
+            1.0 / (height as f32 * image.downscale),
+        ];
+        let params = BlurParams {
+            step: [
+                (bounds.origin.x.0 - backdrop.origin[0]) * scale[0],
+                (bounds.origin.y.0 - backdrop.origin[1]) * scale[1],
+            ],
+            source_scale: [
+                bounds.size.width.0 * scale[0],
+                bounds.size.height.0 * scale[1],
+            ],
+            source_max: [
+                (image.size[0] as f32 - 0.5) / width as f32,
+                (image.size[1] as f32 - 0.5) / height as f32,
+            ],
+            mode: BLUR_PROBE,
+            ..BlurParams::default()
+        };
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: slot as f32,
+            TopLeftY: 0.0,
+            Width: 1.0,
+            Height: 1.0,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        self.draw_blur(&params, &view, viewport, image.texture)?;
+        self.effects.probes.ids.push(id);
+        self.restore_pass(target)
+    }
+
+    /// Queues the copy of the frame's probe measurements to the CPU.
+    pub(super) fn queue_probes(&mut self) -> Result<()> {
+        let probes = &mut self.effects.probes;
+        let (Some(row), false) = (&probes.row, probes.ids.is_empty()) else {
+            return Ok(());
+        };
+        let devices = self.devices.as_ref().context("devices missing")?;
+        // With every readback on its way, the newest is overwritten: what the
+        // last frame measured has to arrive even if no frame follows.
+        let readback = if probes.pending.len() < PROBE_READBACKS {
+            probes.free.pop()
+        } else {
+            probes.pending.pop_back()
+        };
+        let mut readback = match readback {
+            Some(readback) => readback,
+            None => ProbeReadback::new(&devices.device)?,
+        };
+        // SAFETY: both textures are of the same size and format, on this device.
+        unsafe {
+            devices
+                .device_context
+                .CopyResource(&readback.staging, &row.texture)
+        };
+        std::mem::swap(&mut readback.ids, &mut probes.ids);
+        probes.pending.push_back(readback);
+        Ok(())
+    }
+
+    /// Takes the probe measurements the GPU has finished since the last call,
+    /// oldest first, without waiting for the others.
+    pub fn take_backdrop_readings(&mut self) -> Vec<(ProbeId, f32)> {
+        let mut readings = Vec::new();
+        let probes = &mut self.effects.probes;
+        let Some(devices) = &self.devices else {
+            return readings;
+        };
+        while let Some(readback) = probes.pending.front() {
+            match readback.read(&devices.device_context) {
+                Ok(None) => break,
+                Ok(Some(luminances)) => {
+                    readings.extend(readback.ids.iter().copied().zip(luminances));
+                }
+                // The device was lost: what replaces it measures again.
+                Err(error) => log::error!("{error:#}"),
+            }
+            probes.free.extend(probes.pending.pop_front());
+        }
+        readings
     }
 
     /// Drops the effect textures that frames stopped using a while ago. Called

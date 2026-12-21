@@ -547,7 +547,7 @@ impl D3D11Renderer {
         let target = self.window_target()?;
         self.draw_scene(scene, scene, &target)?;
         self.discard_depth_buffer();
-        Ok(())
+        self.queue_probes()
     }
 
     fn window_target(&self) -> Result<PassTarget> {

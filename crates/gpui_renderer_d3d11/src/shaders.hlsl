@@ -1915,12 +1915,15 @@ cbuffer BlurParams: register(b3) {
     // The last texture coordinates the source covers.
     float2 blur_source_max;
     // BLUR_DOWNSAMPLE draws the source at half its size with a [1 3 3 1] tent
-    // on each axis; `blur_step` then holds one source texel.
+    // on each axis; `blur_step` then holds one source texel. BLUR_PROBE writes
+    // the mean luminance of the source's texture coordinates from `blur_step`
+    // over `blur_source_scale`.
     uint blur_mode;
     float3 blur_pad;
 };
 
 static const uint BLUR_DOWNSAMPLE = 1u;
+static const uint BLUR_PROBE = 2u;
 
 struct BlurFragmentInput {
     float4 position: SV_Position;
@@ -1939,6 +1942,16 @@ float4 blur_sample(float2 uv) {
 }
 
 float4 effect_blur_fragment(BlurFragmentInput input): SV_Target {
+    if (blur_mode == BLUR_PROBE) {
+        float sum = 0.0;
+        for (uint y = 0u; y < 8u; y++) {
+            for (uint x = 0u; x < 8u; x++) {
+                float4 color = blur_sample(blur_step + (float2(x, y) + 0.5) / 8.0 * blur_source_scale);
+                sum += dot(unpremultiply(color), GRAYSCALE_FACTORS);
+            }
+        }
+        return float4((sum / 64.0).xxx, 1.0);
+    }
     float2 uv = input.position.xy * blur_source_scale;
     if (blur_mode == BLUR_DOWNSAMPLE) {
         // Four bilinear samples 0.75 texels off the center weigh the 4x4
