@@ -5,7 +5,8 @@ cbuffer GlobalParams: register(b0) {
     float subpixel_enhanced_contrast;
     uint is_bgr;
     float depth_scale;
-    uint2 global_pad;
+    // Where the render target starts in window coordinates.
+    float2 global_origin;
 };
 
 cbuffer BatchParams: register(b1) {
@@ -100,8 +101,13 @@ static const float3 GRAYSCALE_FACTORS = float3(0.2126f, 0.7152f, 0.0722f);
 static const uint SIMPLE_PRIMITIVE_FLAG = 1u << 31;
 
 float4 to_device_position_impl(float2 position) {
-    float2 device_position = position / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    float2 device_position = (position - global_origin) / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
     return float4(device_position, 0., 1.);
+}
+
+// A fragment's position in window coordinates.
+float2 scene_position(float4 position) {
+    return position.xy + global_origin;
 }
 
 float4 to_device_position(float2 unit_vertex, Bounds bounds) {
@@ -278,7 +284,7 @@ float4 to_device_position_transformed(float2 unit_vertex, Bounds bounds,
                                       TransformationMatrix transformation) {
     float2 position = unit_vertex * bounds.size + bounds.origin;
     float2 transformed = mul(position, transformation.rotation_scale) + transformation.translation;
-    float2 device_position = transformed / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    float2 device_position = (transformed - global_origin) / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
     return float4(device_position, 0.0, 1.0);
 }
 
@@ -561,12 +567,12 @@ float4 quad_fragment(QuadFragmentInput input): SV_Target {
 
     Quad quad = quads[input.quad_id];
     float4 background =
-        background_color(input.background, quad.background, quad.bounds, input.position.xy);
+        background_color(input.background, quad.background, quad.bounds, scene_position(input.position));
     bool unrounded = !has_rounded_corners(quad.corner_radii);
 
     float2 size = quad.bounds.size;
     float2 half_size = size / 2.;
-    float2 the_point = input.position.xy - quad.bounds.origin;
+    float2 the_point = scene_position(input.position) - quad.bounds.origin;
     float2 center_to_point = the_point - half_size;
 
     // Signed distance field threshold for inclusion of pixels. 0.5 is the
@@ -984,18 +990,18 @@ float4 shadow_fragment(ShadowFragmentInput input): SV_TARGET {
 
     float alpha;
     if (shadow.blur_radius == 0.) {
-        float distance = quad_sdf(input.position.xy, shadow.shape_bounds, shadow.shape_corner_radii);
+        float distance = quad_sdf(scene_position(input.position), shadow.shape_bounds, shadow.shape_corner_radii);
         alpha = saturate(0.5 - distance);
     } else {
         float2 center = shadow.shape_bounds.origin + shadow.shape_bounds.size / 2.;
-        alpha = blurred_rounded_rect(input.position.xy - center, input.blur);
+        alpha = blurred_rounded_rect(scene_position(input.position) - center, input.blur);
     }
 
     if (shadow.inset != 0u) {
         // The inset shadow is the complement of the (blurred) hole rect, clipped to the element.
         // `saturate(0.5 - d)` gives a 1-pixel antialiased edge: d <= -0.5 -> 1, d >= 0.5 -> 0.
         alpha = 1.0 - alpha;
-        float element_distance = quad_sdf(input.position.xy, shadow.bounds, shadow.corner_radii);
+        float element_distance = quad_sdf(scene_position(input.position), shadow.bounds, shadow.corner_radii);
         alpha *= saturate(0.5 - element_distance);
     }
 
@@ -1138,7 +1144,7 @@ void correct_for_endpoint(float2 endpoint, float step, float2 reference, float2 
 }
 
 float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
-    float2 center = floor(input.position.xy) + 0.5;
+    float2 center = floor(scene_position(input.position)) + 0.5;
     if (input.background.tag == 0u
         && (any(center < input.curve_box.xy) || any(center > input.curve_box.zw))) {
         return input.background.color0;
@@ -1175,7 +1181,7 @@ float4 path_tile_fragment(PathTileFragmentInput input): SV_Target {
     }
 
     float4 color =
-        background_color(input.background, paint.color, paint.bounds, input.position.xy);
+        background_color(input.background, paint.color, paint.bounds, scene_position(input.position));
     return float4(color.rgb, color.a * coverage);
 }
 
@@ -1230,7 +1236,7 @@ float4 underline_fragment(UnderlineFragmentInput input): SV_Target {
     float half_thickness = underline.thickness * 0.5;
     float2 origin = underline.bounds.origin;
 
-    float2 st = ((input.position.xy - origin) / underline.bounds.size.y) - float2(0., 0.5);
+    float2 st = ((scene_position(input.position) - origin) / underline.bounds.size.y) - float2(0., 0.5);
     float frequency = (M_PI_F * WAVE_FREQUENCY * underline.wave_thickness) / underline.bounds.size.y;
     float amplitude = (underline.wave_thickness * WAVE_HEIGHT_RATIO) / underline.bounds.size.y;
 
@@ -1437,7 +1443,7 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
     if (sprite.grayscale != 0u) {
         color.rgb = dot(color.rgb, GRAYSCALE_FACTORS);
     }
-    float distance = quad_sdf(input.position.xy, sprite.bounds, sprite.corner_radii);
+    float distance = quad_sdf(scene_position(input.position), sprite.bounds, sprite.corner_radii);
     color.a *= input.opacity * saturate(0.5 - distance);
     return color;
 }

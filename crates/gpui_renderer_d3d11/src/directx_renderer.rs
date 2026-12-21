@@ -106,6 +106,8 @@ pub struct D3D11Renderer {
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
     direct_composition: Option<DirectComposition>,
+    /// The viewport of the pass being drawn, with the current depth range.
+    pass_viewport: D3D11_VIEWPORT,
     font_rendering_params: FontRenderingParams,
     invalidate_devices: Arc<AtomicBool>,
 
@@ -117,6 +119,27 @@ pub struct D3D11Renderer {
     /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
     /// meaning we lost all the allocated gpu textures and scene resources.
     skip_draws: bool,
+}
+
+/// What a pass draws into: the window's back buffer or a pooled texture.
+struct PassTarget {
+    render_target_view: Option<ID3D11RenderTargetView>,
+    depth_stencil_view: Option<ID3D11DepthStencilView>,
+    /// How many pixels the pass draws, from the first.
+    size: [u32; 2],
+}
+
+impl PassTarget {
+    fn viewport(&self) -> D3D11_VIEWPORT {
+        D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: self.size[0] as f32,
+            Height: self.size[1] as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        }
+    }
 }
 
 /// Direct3D objects
@@ -269,6 +292,7 @@ impl D3D11Renderer {
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectX render pipelines")?;
         let direct_composition = create_direct_composition(&devices, &resources, target)?;
+        let pass_viewport = resources.viewport;
 
         Ok(Self {
             target,
@@ -278,6 +302,7 @@ impl D3D11Renderer {
             globals,
             pipelines,
             direct_composition,
+            pass_viewport,
             font_rendering_params,
             invalidate_devices,
             width: 1,
@@ -328,24 +353,10 @@ impl D3D11Renderer {
             .as_ref()
             .expect("devices missing")
             .device_context;
-        let FontRenderingParams {
-            gamma_ratios,
-            grayscale_enhanced_contrast,
-            subpixel_enhanced_contrast,
-            is_bgr,
-        } = self.font_rendering_params;
-        update_buffer(
-            device_context,
-            self.globals.global_params_buffer.as_ref().unwrap(),
-            &[GlobalParams {
-                gamma_ratios,
-                viewport_size: [resources.viewport.Width, resources.viewport.Height],
-                grayscale_enhanced_contrast,
-                subpixel_enhanced_contrast,
-                is_bgr: is_bgr as u32,
-                depth_scale,
-                _pad: [0; 2],
-            }],
+        self.write_global_params(
+            [resources.viewport.Width, resources.viewport.Height],
+            [0.0, 0.0],
+            depth_scale,
         )?;
         unsafe {
             device_context.ClearRenderTargetView(
@@ -377,6 +388,39 @@ impl D3D11Renderer {
                 .PSSetConstantBuffers(0, Some(slice::from_ref(&self.globals.global_params_buffer)));
         }
         Ok(())
+    }
+
+    /// Sets the constants every pipeline reads, for a pass into a target of
+    /// `viewport_size` pixels whose first pixel is at `origin` in window coordinates.
+    fn write_global_params(
+        &self,
+        viewport_size: [f32; 2],
+        origin: [f32; 2],
+        depth_scale: f32,
+    ) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let FontRenderingParams {
+            gamma_ratios,
+            grayscale_enhanced_contrast,
+            subpixel_enhanced_contrast,
+            is_bgr,
+        } = self.font_rendering_params;
+        update_buffer(
+            &devices.device_context,
+            self.globals
+                .global_params_buffer
+                .as_ref()
+                .context("global params buffer missing")?,
+            &[GlobalParams {
+                gamma_ratios,
+                viewport_size,
+                grayscale_enhanced_contrast,
+                subpixel_enhanced_contrast,
+                is_bgr: is_bgr as u32,
+                depth_scale,
+                origin,
+            }],
+        )
     }
 
     fn discard_depth_buffer(&self) -> Option<()> {
@@ -485,6 +529,26 @@ impl D3D11Renderer {
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
         let depth_scale = quad_depth_scale(scene.quads.len());
         self.pre_draw(&clear_color, depth_scale)?;
+        let target = self.window_target()?;
+        self.draw_scene(scene, &target)?;
+        self.discard_depth_buffer();
+        Ok(())
+    }
+
+    fn window_target(&self) -> Result<PassTarget> {
+        let resources = self.resources.as_ref().context("resources missing")?;
+        Ok(PassTarget {
+            render_target_view: resources.render_target_view.clone(),
+            depth_stencil_view: resources.depth_stencil_view.clone(),
+            size: [self.width, self.height],
+        })
+    }
+
+    /// Draws `scene` into `target`, whose depth buffer is cleared.
+    fn draw_scene(&mut self, scene: &Scene, target: &PassTarget) -> Result<()> {
+        let depth_scale = quad_depth_scale(scene.quads.len());
+        self.pass_viewport = target.viewport();
+        self.restore_pass(target)?;
         self.upload_scene_buffers(scene)?;
 
         let annotation = self
@@ -502,7 +566,6 @@ impl D3D11Renderer {
             });
             self.draw_opaque_quads(scene.quads.len())?;
         }
-
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
         for batch in scene.batches() {
@@ -562,7 +625,6 @@ impl D3D11Renderer {
                 )
             })?;
         }
-        self.discard_depth_buffer();
         Ok(())
     }
 
@@ -651,25 +713,46 @@ impl D3D11Renderer {
         }
     }
 
-    fn set_viewport_depth_range(&self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
+    /// Binds `target` and the pass's viewport, at its start and after drawing elsewhere.
+    fn restore_pass(&self, target: &PassTarget) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
-        let resources = self.resources.as_ref().context("resources missing")?;
+        unsafe {
+            devices.device_context.OMSetRenderTargets(
+                Some(slice::from_ref(&target.render_target_view)),
+                target.depth_stencil_view.as_ref(),
+            );
+            devices
+                .device_context
+                .RSSetViewports(Some(slice::from_ref(&self.pass_viewport)));
+        }
+        Ok(())
+    }
+
+    fn set_viewport_depth_range(&mut self, minimum_depth: f32, maximum_depth: f32) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
         // Equal endpoints collapse every shader depth to the same value.
-        let viewport = D3D11_VIEWPORT {
-            MinDepth: minimum_depth,
-            MaxDepth: maximum_depth,
-            ..resources.viewport
-        };
+        self.pass_viewport.MinDepth = minimum_depth;
+        self.pass_viewport.MaxDepth = maximum_depth;
         unsafe {
             devices
                 .device_context
-                .RSSetViewports(Some(slice::from_ref(&viewport)))
+                .RSSetViewports(Some(slice::from_ref(&self.pass_viewport)))
         };
         Ok(())
     }
 
     fn draw_opaque_quads(&self, quad_count: usize) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
+        let viewport = D3D11_VIEWPORT {
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+            ..self.pass_viewport
+        };
+        unsafe {
+            devices
+                .device_context
+                .RSSetViewports(Some(slice::from_ref(&viewport)))
+        };
         self.pipelines.opaque_quad_pipeline.draw(
             &devices.device_context,
             &self.pipelines.quad_pipeline,
@@ -1219,7 +1302,8 @@ struct GlobalParams {
     subpixel_enhanced_contrast: f32,
     is_bgr: u32,
     depth_scale: f32,
-    _pad: [u32; 2],
+    /// Window coordinates of the render target's first pixel.
+    origin: [f32; 2],
 }
 
 #[derive(Clone, Copy, Debug, Default)]
