@@ -1,13 +1,13 @@
 //! Layer effects: a subtree drawn into a texture of its own and composited with
-//! a rounded clip, a gradient mask, group opacity and
+//! a blur, a glow, a rounded clip, a gradient mask, group opacity and
 //! a transform.
 
 use std::rc::Rc;
 
 use crate::{
     AbsoluteLength, AnyElement, App, Bounds, ContentMask, Corners, DefiniteLength, DrawOrder,
-    Element, ElementId, GlobalElementId, InspectorElementId, IntoElement, LayoutId, Pixels, Point,
-    Radians, ScaledPixels, TransformationMatrix, Window, point, relative, size,
+    Element, ElementId, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId, Pixels,
+    Point, Radians, ScaledPixels, TransformationMatrix, Window, point, relative, size,
 };
 
 /// The most stops a [`LinearMask`] has.
@@ -16,28 +16,34 @@ pub const MAX_MASK_STOPS: usize = 4;
 /// How a subtree is composited into what is behind it.
 ///
 /// Lengths are logical pixels and points are relative to the bounds the effect
-/// is painted with. The steps follow CSS: the clip,
+/// is painted with. The steps follow CSS: blur and glow first, then the clip,
 /// the mask and the opacity, all in the subtree's own coordinates, and the
 /// transform last.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Effect {
     /// Group opacity.
     pub opacity: f32,
+    /// Standard deviation of a Gaussian blur, like CSS `filter: blur()`.
+    pub blur: Pixels,
     /// Scale and rotation about a point, then a translation.
     pub transform: EffectTransform,
     /// Clips the subtree to the bounds, with these corner radii.
     pub clip: Option<Corners<Pixels>>,
     /// Multiplies the subtree's alpha.
     pub mask: Option<LinearMask>,
+    /// A blurred, tinted copy of the subtree drawn under it.
+    pub glow: Option<Glow>,
 }
 
 impl Default for Effect {
     fn default() -> Self {
         Self {
             opacity: 1.0,
+            blur: Pixels::ZERO,
             transform: EffectTransform::default(),
             clip: None,
             mask: None,
+            glow: None,
         }
     }
 }
@@ -51,6 +57,12 @@ impl Effect {
     /// Sets the group opacity.
     pub fn opacity(mut self, opacity: f32) -> Self {
         self.opacity = opacity;
+        self
+    }
+
+    /// Blurs the subtree with this standard deviation.
+    pub fn blur(mut self, radius: Pixels) -> Self {
+        self.blur = radius;
         self
     }
 
@@ -91,12 +103,20 @@ impl Effect {
         self
     }
 
+    /// Draws a blurred, tinted copy of the subtree under it.
+    pub fn glow(mut self, glow: Glow) -> Self {
+        self.glow = Some(glow);
+        self
+    }
+
     /// Whether compositing with this effect looks the same as painting directly.
     pub fn is_identity(&self) -> bool {
         self.opacity >= 1.0
+            && self.blur <= Pixels::ZERO
             && self.transform.is_identity()
             && self.clip.is_none()
             && self.mask.is_none()
+            && self.glow.is_none()
     }
 
     pub(crate) fn to_paint(
@@ -124,6 +144,7 @@ impl Effect {
             bounds: bounds.scale(scale_factor),
             content_mask: content_mask.scale(scale_factor),
             opacity: self.opacity.clamp(0.0, 1.0),
+            blur: self.blur.scale(scale_factor),
             transform,
             clip: self.clip.map(|radii| {
                 radii
@@ -135,6 +156,11 @@ impl Effect {
                 end: (bounds.origin + mask.end).scale(scale_factor),
                 stops: mask.stops,
                 stop_count: mask.stop_count,
+            }),
+            glow: self.glow.map(|glow| PaintGlow {
+                color: glow.color,
+                blur: glow.blur.scale(scale_factor),
+                offset: glow.offset.scale(scale_factor),
             }),
         }
     }
@@ -218,6 +244,18 @@ pub fn mask_stop(offset: f32, alpha: f32) -> MaskStop {
     MaskStop { offset, alpha }
 }
 
+/// A blurred copy of the subtree in one color, drawn under it, like CSS
+/// `text-shadow` and `drop-shadow()`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glow {
+    /// Multiplies the subtree's alpha.
+    pub color: Hsla,
+    /// Standard deviation of the blur.
+    pub blur: Pixels,
+    /// Moves the copy.
+    pub offset: Point<Pixels>,
+}
+
 /// An [`Effect`] in device pixels, as recorded in a scene.
 #[derive(Clone, Copy, Debug)]
 #[expect(missing_docs)]
@@ -227,21 +265,27 @@ pub struct PaintEffect {
     /// Clips the composited layer.
     pub content_mask: ContentMask<ScaledPixels>,
     pub opacity: f32,
+    pub blur: ScaledPixels,
     /// From the subtree's coordinates to the coordinates it is composited in.
     pub transform: TransformationMatrix,
     pub clip: Option<Corners<ScaledPixels>>,
     pub mask: Option<PaintMask>,
+    pub glow: Option<PaintGlow>,
 }
 
 impl PaintEffect {
-    /// How far around the subtree the layer reaches: one pixel that keeps
-    /// transparent texels there for bilinear sampling.
+    /// How far blur and glow carry the subtree's pixels, plus one pixel that
+    /// keeps transparent texels around it for bilinear sampling.
     pub(crate) fn spread(&self) -> ScaledPixels {
-        ScaledPixels(1.0)
+        let blur = (self.blur.0 * 3.0).ceil();
+        let glow = self.glow.map_or(0.0, |glow| {
+            (glow.blur.0 * 3.0).ceil() + glow.offset.x.0.abs().max(glow.offset.y.0.abs()).ceil()
+        });
+        ScaledPixels(blur.max(glow) + 1.0)
     }
 
     /// The part of the subtree, in its own coordinates, that can show once
-    /// transformed and clipped by `content_mask`: the subtree is
+    /// blurred, transformed and clipped by `content_mask`: the subtree is
     /// clipped to it instead of the mask, which applies to the composited layer.
     /// `None` when the transform flattens the layer.
     pub(crate) fn subtree_clip(&self) -> Option<Bounds<ScaledPixels>> {
@@ -262,6 +306,15 @@ pub struct PaintMask {
     pub end: Point<ScaledPixels>,
     pub stops: [MaskStop; MAX_MASK_STOPS],
     pub stop_count: u32,
+}
+
+/// A [`Glow`] in device pixels.
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs)]
+pub struct PaintGlow {
+    pub color: Hsla,
+    pub blur: ScaledPixels,
+    pub offset: Point<ScaledPixels>,
 }
 
 /// Where an effect layer is composited among the primitives of a scene.

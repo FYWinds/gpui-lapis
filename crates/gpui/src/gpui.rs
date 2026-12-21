@@ -157,8 +157,8 @@ pub use easing::{
     bounce, ease_in_out, ease_out_quint, heartbeat, linear, pulsating_between, quadratic,
 };
 pub use effect::{
-    Effect, EffectContent, EffectLayer, EffectTransform, LinearMask, MAX_MASK_STOPS, MaskStop,
-    PaintEffect, PaintMask, WithEffect, mask_stop, with_effect,
+    Effect, EffectContent, EffectLayer, EffectTransform, Glow, LinearMask, MAX_MASK_STOPS,
+    MaskStop, PaintEffect, PaintGlow, PaintMask, WithEffect, mask_stop, with_effect,
 };
 pub use element::{
     AnyElement, Drawable, Element, Empty, GlobalElementId, IntoElement, ParentElement, Render,

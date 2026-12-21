@@ -1,4 +1,4 @@
-use std::{cell::RefCell, rc::Rc, sync::Arc};
+use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
 use anyhow::Result;
 use gpui::{
@@ -7,6 +7,7 @@ use gpui::{
     Window, WindowHandle, blue, div, px, red, size, with_effect,
 };
 
+use super::POOL_IDLE_LIFETIME;
 use crate::D3D11HeadlessRenderer;
 
 /// Lets a test reach the renderer that draws its window.
@@ -42,6 +43,7 @@ impl Render for Root {
 }
 
 struct Stage {
+    renderer: SharedRenderer,
     cx: HeadlessAppContext,
     window: WindowHandle<Root>,
 }
@@ -49,9 +51,10 @@ struct Stage {
 impl Stage {
     /// A window of 100 by 100 logical pixels.
     fn new() -> Self {
-        let shared = SharedRenderer(Rc::new(RefCell::new(
+        let renderer = SharedRenderer(Rc::new(RefCell::new(
             D3D11HeadlessRenderer::new().expect("a D3D11 device"),
         )));
+        let shared = renderer.clone();
         let mut cx = HeadlessAppContext::with_platform(
             Arc::new(gpui::NoopTextSystem::new()),
             Arc::new(()),
@@ -62,7 +65,11 @@ impl Stage {
                 gpui::AppContext::new(cx, |_| Root(Box::new(|| div().into_any_element())))
             })
             .expect("a window");
-        Self { cx, window }
+        Self {
+            renderer,
+            cx,
+            window,
+        }
     }
 
     fn draw(&mut self, build: impl Fn() -> AnyElement + 'static) -> BgraImage {
@@ -119,4 +126,34 @@ fn oversized_clip_radii_make_a_capsule() {
         let effect = Effect::new().clip(Corners::all(px(9999.)));
         with_effect(div().size_full().bg(blue()), effect).into_any_element()
     });
+}
+
+#[test]
+fn textures_stay_until_frames_stop_using_them() {
+    let mut stage = Stage::new();
+    // A wide blur goes through textures it is done with before the frame ends.
+    stage.draw(|| {
+        let blurred = Effect::new().blur(px(20.));
+        with_effect(div().size_full().bg(blue()), blurred).into_any_element()
+    });
+    let later = Instant::now() + POOL_IDLE_LIFETIME * 2;
+    // Every texture of the frame on screen stays, however long nothing is drawn.
+    assert!(
+        !stage
+            .renderer
+            .0
+            .borrow_mut()
+            .renderer()
+            .effects
+            .pool
+            .trim(later)
+    );
+
+    stage.draw(|| div().into_any_element());
+    let mut renderer = stage.renderer.0.borrow_mut();
+    let pool = &mut renderer.renderer().effects.pool;
+    assert!(!pool.trim(Instant::now()));
+    assert!(!pool.textures.is_empty());
+    assert!(pool.trim(later));
+    assert!(pool.textures.is_empty());
 }

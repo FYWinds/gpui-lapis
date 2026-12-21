@@ -1,7 +1,8 @@
 //! Effect layers.
 //!
 //! Before the window's pass, each effect layer's subtree is drawn into a pooled
-//! texture of its own, inner layers first. That can't happen in the middle of another pass, which would have its
+//! texture of its own, inner layers first, and blurred if the effect asks for
+//! it. That can't happen in the middle of another pass, which would have its
 //! instance buffers overwritten. Passes then composite each layer at its place
 //! in the drawing order.
 
@@ -11,18 +12,18 @@ use std::{
 };
 
 use anyhow::{Context as _, Result};
-use gpui::{Bounds, EffectContent, EffectLayer, ScaledPixels, Scene, quad_depth_scale};
+use gpui::{Bounds, EffectContent, EffectLayer, Rgba, ScaledPixels, Scene, quad_depth_scale};
 use windows::{
     Win32::Graphics::{
-        Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+        Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
         Direct3D11::{
             D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
             D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
-            D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL, D3D11_DEPTH_WRITE_MASK_ZERO,
-            D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, ID3D11BlendState, ID3D11Buffer,
-            ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
-            ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView,
-            ID3D11VertexShader,
+            D3D11_BLEND_ZERO, D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL,
+            D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_VIEWPORT,
+            ID3D11BlendState, ID3D11Buffer, ID3D11DepthStencilState, ID3D11DepthStencilView,
+            ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader, ID3D11RenderTargetView,
+            ID3D11ShaderResourceView, ID3D11VertexShader,
         },
         Dxgi::{
             Common::{DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC},
@@ -39,6 +40,15 @@ use super::{
     update_buffer,
 };
 
+/// Blurs narrower than this, in pixels, are not drawn.
+const MIN_SIGMA: f32 = 0.2;
+/// The widest blur drawn at a texture's resolution; wider ones are drawn on a
+/// texture halved until they fit, which [`BlurParams::taps`] has room for.
+const MAX_PASS_SIGMA: f32 = 4.0;
+/// Variance, in squared source texels, that a [1 3 3 1] tent downsample adds.
+const TENT_VARIANCE: f32 = 0.75;
+/// Variance, in squared texels, that magnifying through a cubic B-spline adds.
+const BSPLINE_VARIANCE: f32 = 1.0 / 3.0;
 /// Pooled textures grow in steps of this many pixels, so that layers whose
 /// size changes a little from frame to frame keep their texture.
 const POOL_GRANULARITY: u32 = 64;
@@ -46,15 +56,49 @@ const POOL_GRANULARITY: u32 = 64;
 /// frame that needs one like it.
 const POOL_IDLE_LIFETIME: Duration = Duration::from_secs(2);
 
+// Bits of `CompositeParams::smooth`, as in shaders.hlsl.
+const SMOOTH_LAYER: u32 = 1;
+const SMOOTH_GLOW: u32 = 2;
+// `BlurParams::mode`, as in shaders.hlsl.
+const BLUR_GAUSSIAN: u32 = 0;
+const BLUR_DOWNSAMPLE: u32 = 1;
+
 pub(super) struct EffectRenderer {
     composite_vertex: ID3D11VertexShader,
     composite_fragment: ID3D11PixelShader,
+    blur_vertex: ID3D11VertexShader,
+    blur_fragment: ID3D11PixelShader,
     composite_params: Option<ID3D11Buffer>,
+    blur_params: Option<ID3D11Buffer>,
     premultiplied_blend: ID3D11BlendState,
+    replace_blend: ID3D11BlendState,
     depth_test: ID3D11DepthStencilState,
     pool: TexturePool,
-    /// The texture of each effect content of the frame, by pool index.
-    layers: Vec<Option<usize>>,
+    /// The textures of each effect content of the frame.
+    layers: Vec<Option<PreparedLayer>>,
+}
+
+/// An effect layer's textures, by pool index.
+#[derive(Clone, Copy)]
+struct PreparedLayer {
+    sharp: Option<usize>,
+    blurred: Option<Blurred>,
+    glow: Option<Blurred>,
+}
+
+/// A texture holding a blurred image at `1 / downscale` of its resolution.
+#[derive(Clone, Copy)]
+struct Blurred {
+    texture: usize,
+    size: [u32; 2],
+    downscale: f32,
+}
+
+enum BlurPass {
+    /// Halves the source with a [1 3 3 1] tent on each axis.
+    Downsample,
+    /// A Gaussian along `axis` at the source's resolution.
+    Gaussian { axis: [f32; 2], sigma: f32 },
 }
 
 impl EffectRenderer {
@@ -69,8 +113,18 @@ impl EffectRenderer {
                 device,
                 module(ShaderModule::EffectComposite, ShaderStage::Fragment)?,
             )?,
+            blur_vertex: create_vertex_shader(
+                device,
+                module(ShaderModule::EffectBlur, ShaderStage::Vertex)?,
+            )?,
+            blur_fragment: create_fragment_shader(
+                device,
+                module(ShaderModule::EffectBlur, ShaderStage::Fragment)?,
+            )?,
             composite_params: create_constant_buffer::<CompositeParams>(device)?,
-            premultiplied_blend: premultiplied_blend_state(device)?,
+            blur_params: create_constant_buffer::<BlurParams>(device)?,
+            premultiplied_blend: premultiplied_blend_state(device, true)?,
+            replace_blend: premultiplied_blend_state(device, false)?,
             depth_test: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?,
             pool: TexturePool::default(),
             layers: Vec::new(),
@@ -87,7 +141,10 @@ impl D3D11Renderer {
             self.globals.global_params_buffer.clone(),
             self.globals.batch_params_buffer.clone(),
         ];
-        let buffers = [self.effects.composite_params.clone()];
+        let buffers = [
+            self.effects.composite_params.clone(),
+            self.effects.blur_params.clone(),
+        ];
         unsafe {
             devices
                 .device_context
@@ -125,11 +182,11 @@ impl D3D11Renderer {
             return Ok(());
         }
         let size = [bounds.size.width.0 as u32, bounds.size.height.0 as u32];
-        let texture = self.acquire(size)?;
-        let target =
-            self.effects
-                .pool
-                .target(texture, [bounds.origin.x.0, bounds.origin.y.0], size);
+        let sharp = self.acquire(size, true)?;
+        let target = self
+            .effects
+            .pool
+            .target(sharp, [bounds.origin.x.0, bounds.origin.y.0], size);
         let depth_scale = quad_depth_scale(content.scene.quads.len());
         self.write_global_params([size[0] as f32, size[1] as f32], target.origin, depth_scale)?;
         let devices = self.devices.as_ref().context("devices missing")?;
@@ -146,7 +203,28 @@ impl D3D11Renderer {
         }
         self.draw_scene(root, &content.scene, &target)?;
 
-        self.effects.layers[index] = Some(texture);
+        let effect = &content.effect;
+        let sharp_image = Blurred {
+            texture: sharp,
+            size,
+            downscale: 1.0,
+        };
+        let blurred = (effect.blur.0 > MIN_SIGMA)
+            .then(|| self.blur(sharp_image, effect.blur.0, false))
+            .transpose()?;
+        let glow = effect
+            .glow
+            .map(|glow| self.blur(sharp_image, glow.blur.0, false))
+            .transpose()?;
+        let is_sharp = |image: Option<Blurred>| image.is_some_and(|image| image.texture == sharp);
+        if blurred.is_some() && !is_sharp(blurred) && !is_sharp(glow) {
+            self.effects.pool.release(sharp);
+        }
+        self.effects.layers[index] = Some(PreparedLayer {
+            sharp: blurred.is_none().then_some(sharp),
+            blurred,
+            glow,
+        });
         Ok(())
     }
 
@@ -155,11 +233,23 @@ impl D3D11Renderer {
         for layer in layers {
             let content = &root.effect_contents()[layer.content];
 
-            if let Some(texture) = self.effects.layers[layer.content] {
+            if let Some(prepared) = self.effects.layers[layer.content] {
                 let pool = &self.effects.pool;
                 let mut params = CompositeParams::new(layer, content);
-                params.set_sharp(pool.size(texture));
-                self.composite(&params, pool.view(texture))?;
+                let mut textures = [None, None, None];
+                if let Some(sharp) = prepared.sharp {
+                    params.set_sharp(pool.size(sharp));
+                    textures[0] = pool.view(sharp);
+                }
+                if let Some(image) = prepared.blurred {
+                    params.set_blurred(&image, pool.size(image.texture));
+                    textures[1] = pool.view(image.texture);
+                }
+                if let Some(image) = prepared.glow {
+                    params.set_glow(&image, pool.size(image.texture));
+                    textures[2] = pool.view(image.texture);
+                }
+                self.composite(&params, textures)?;
             }
         }
         Ok(())
@@ -169,7 +259,7 @@ impl D3D11Renderer {
     fn composite(
         &self,
         params: &CompositeParams,
-        texture: Option<ID3D11ShaderResourceView>,
+        textures: [Option<ID3D11ShaderResourceView>; 3],
     ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let context = &devices.device_context;
@@ -186,11 +276,11 @@ impl D3D11Renderer {
             context.VSSetShader(&self.effects.composite_vertex, None);
             context.PSSetShader(&self.effects.composite_fragment, None);
             context.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
-            context.PSSetShaderResources(4, Some(&[texture]));
+            context.PSSetShaderResources(4, Some(&textures));
             context.OMSetBlendState(&self.effects.premultiplied_blend, None, 0xFFFFFFFF);
             context.OMSetDepthStencilState(&self.effects.depth_test, 0);
             context.Draw(4, 0);
-            context.PSSetShaderResources(4, Some(&[None]));
+            context.PSSetShaderResources(4, Some(&[None, None, None]));
         }
         Ok(())
     }
@@ -236,11 +326,157 @@ impl D3D11Renderer {
         }
     }
 
-    fn acquire(&mut self, size: [u32; 2]) -> Result<usize> {
+    /// Blurs `source` with standard deviation `sigma`, in its pixels. Wide
+    /// blurs go down a chain of half-size tent downsamples and end with a
+    /// Gaussian there; the composite magnifies the result through a cubic
+    /// B-spline. The variance the downsamples and the magnification add comes
+    /// off the Gaussian, so the whole is `sigma`. `consume` lets the source go
+    /// back to the pool.
+    fn blur(&mut self, source: Blurred, sigma: f32, consume: bool) -> Result<Blurred> {
+        if sigma <= MIN_SIGMA {
+            return Ok(source);
+        }
+        let variance = sigma * sigma;
+        // In the current level's texels, what remains for its Gaussian.
+        let remaining = |image: &Blurred, added: f32| {
+            let scale = image.downscale;
+            let magnified = if scale > 1.0 {
+                BSPLINE_VARIANCE * scale * scale
+            } else {
+                0.0
+            };
+            ((variance - added - magnified) / (scale * scale))
+                .max(0.0)
+                .sqrt()
+        };
+        let mut current = source;
+        let mut owned = consume;
+        let mut added = 0.0;
+        // A read region cut off by the window's edge may be a pixel wide and
+        // still long, so each side shrinks until it can't.
+        while remaining(&current, added) > MAX_PASS_SIGMA && current.size != [1, 1] {
+            let size = [current.size[0].div_ceil(2), current.size[1].div_ceil(2)];
+            let next = self.acquire(size, false)?;
+            self.blur_pass(&current, next, size, BlurPass::Downsample)?;
+            if owned {
+                self.effects.pool.release(current.texture);
+            }
+            added += TENT_VARIANCE * current.downscale * current.downscale;
+            current = Blurred {
+                texture: next,
+                size,
+                downscale: current.downscale * 2.0,
+            };
+            owned = true;
+        }
+        let sigma = remaining(&current, added);
+        // Blurring a single pixel changes nothing.
+        if sigma <= MIN_SIGMA || current.size == [1, 1] {
+            return Ok(current);
+        }
+        let horizontal = self.acquire(current.size, false)?;
+        let pass = |axis| BlurPass::Gaussian { axis, sigma };
+        self.blur_pass(&current, horizontal, current.size, pass([1.0, 0.0]))?;
+        if owned {
+            self.effects.pool.release(current.texture);
+        }
+        let horizontal = Blurred {
+            texture: horizontal,
+            ..current
+        };
+        let vertical = self.acquire(current.size, false)?;
+        self.blur_pass(&horizontal, vertical, current.size, pass([0.0, 1.0]))?;
+        self.effects.pool.release(horizontal.texture);
+        Ok(Blurred {
+            texture: vertical,
+            ..current
+        })
+    }
+
+    /// Draws `source` into the first `size` pixels of `destination`.
+    fn blur_pass(
+        &self,
+        source: &Blurred,
+        destination: usize,
+        size: [u32; 2],
+        pass: BlurPass,
+    ) -> Result<()> {
+        let pool = &self.effects.pool;
+        let [source_width, source_height] = pool.size(source.texture);
+        let texel = [1.0 / source_width as f32, 1.0 / source_height as f32];
+        let mut params = BlurParams {
+            source_max: [
+                (source.size[0] as f32 - 0.5) * texel[0],
+                (source.size[1] as f32 - 0.5) * texel[1],
+            ],
+            ..BlurParams::default()
+        };
+        match pass {
+            BlurPass::Downsample => {
+                params.source_scale = [2.0 * texel[0], 2.0 * texel[1]];
+                params.step = texel;
+                params.mode = BLUR_DOWNSAMPLE;
+            }
+            BlurPass::Gaussian { axis, sigma } => {
+                params.source_scale = texel;
+                params.step = [axis[0] * texel[0], axis[1] * texel[1]];
+                params.mode = BLUR_GAUSSIAN;
+                params.set_gaussian(sigma);
+            }
+        }
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: size[0] as f32,
+            Height: size[1] as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let view = pool.textures[destination]
+            .render_target_view
+            .as_ref()
+            .context("layer texture without a view")?;
+        self.draw_blur(&params, view, viewport, source.texture)
+    }
+
+    /// Runs the blur shader with `params` from the pooled texture `source`.
+    fn draw_blur(
+        &self,
+        params: &BlurParams,
+        destination: &ID3D11RenderTargetView,
+        viewport: D3D11_VIEWPORT,
+        source: usize,
+    ) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let context = &devices.device_context;
+        update_buffer(
+            context,
+            self.effects
+                .blur_params
+                .as_ref()
+                .context("blur params missing")?,
+            slice::from_ref(params),
+        )?;
+        unsafe {
+            context.OMSetRenderTargets(Some(&[Some(destination.clone())]), None);
+            context.RSSetViewports(Some(slice::from_ref(&viewport)));
+            context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST);
+            context.VSSetShader(&self.effects.blur_vertex, None);
+            context.PSSetShader(&self.effects.blur_fragment, None);
+            context.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
+            context.PSSetShaderResources(4, Some(&[self.effects.pool.view(source)]));
+            context.OMSetBlendState(&self.effects.replace_blend, None, 0xFFFFFFFF);
+            context.Draw(3, 0);
+            context.PSSetShaderResources(4, Some(&[None]));
+        }
+        Ok(())
+    }
+
+    fn acquire(&mut self, size: [u32; 2], depth: bool) -> Result<usize> {
         let devices = self.devices.as_ref().context("devices missing")?;
         self.effects
             .pool
-            .acquire(&devices.device, &devices.device_context, size)
+            .acquire(&devices.device, &devices.device_context, size, depth)
     }
 }
 
@@ -287,16 +523,20 @@ impl TexturePool {
         self.textures.len() < count
     }
 
-    /// A cleared texture of at least `size`, with a depth buffer.
+    /// A cleared texture of at least `size`, with a depth buffer if `depth`.
     fn acquire(
         &mut self,
         device: &ID3D11Device,
         context: &ID3D11DeviceContext,
         size: [u32; 2],
+        depth: bool,
     ) -> Result<usize> {
         let now = self.frame_started.context("no frame has begun")?;
         let fits = |texture: &PooledTexture| {
-            !texture.in_use && texture.size[0] >= size[0] && texture.size[1] >= size[1]
+            !texture.in_use
+                && texture.size[0] >= size[0]
+                && texture.size[1] >= size[1]
+                && texture.depth_stencil_view.is_some() == depth
         };
         let area = |texture: &PooledTexture| texture.size[0] * texture.size[1];
         let index = match (0..self.textures.len())
@@ -306,7 +546,8 @@ impl TexturePool {
             Some(index) => index,
             None => {
                 let size = size.map(|side| side.max(1).next_multiple_of(POOL_GRANULARITY));
-                self.textures.push(PooledTexture::new(device, size, now)?);
+                self.textures
+                    .push(PooledTexture::new(device, size, depth, now)?);
                 self.textures.len() - 1
             }
         };
@@ -320,6 +561,10 @@ impl TexturePool {
             }
         }
         Ok(index)
+    }
+
+    fn release(&mut self, index: usize) {
+        self.textures[index].in_use = false;
     }
 
     fn size(&self, index: usize) -> [u32; 2] {
@@ -342,7 +587,7 @@ impl TexturePool {
 }
 
 impl PooledTexture {
-    fn new(device: &ID3D11Device, size: [u32; 2], now: Instant) -> Result<Self> {
+    fn new(device: &ID3D11Device, size: [u32; 2], depth: bool, now: Instant) -> Result<Self> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size[0],
             Height: size[1],
@@ -367,15 +612,21 @@ impl PooledTexture {
             let texture = texture.as_ref().context("creating a layer texture")?;
             device.CreateRenderTargetView(texture, None, Some(&mut render_target_view))?;
             device.CreateShaderResourceView(texture, None, Some(&mut shader_resource_view))?;
-            let depth_desc = D3D11_TEXTURE2D_DESC {
-                Format: DXGI_FORMAT_D32_FLOAT,
-                BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
-                ..desc
-            };
-            let mut depth_texture = None;
-            device.CreateTexture2D(&depth_desc, None, Some(&mut depth_texture))?;
-            let depth_texture = depth_texture.context("creating a layer depth buffer")?;
-            device.CreateDepthStencilView(&depth_texture, None, Some(&mut depth_stencil_view))?;
+            if depth {
+                let depth_desc = D3D11_TEXTURE2D_DESC {
+                    Format: DXGI_FORMAT_D32_FLOAT,
+                    BindFlags: D3D11_BIND_DEPTH_STENCIL.0 as u32,
+                    ..desc
+                };
+                let mut depth_texture = None;
+                device.CreateTexture2D(&depth_desc, None, Some(&mut depth_texture))?;
+                let depth_texture = depth_texture.context("creating a layer depth buffer")?;
+                device.CreateDepthStencilView(
+                    &depth_texture,
+                    None,
+                    Some(&mut depth_stencil_view),
+                )?;
+            }
         }
         Ok(Self {
             render_target_view,
@@ -397,17 +648,23 @@ struct CompositeParams {
     matrix: [f32; 4],
     translation: [f32; 2],
     opacity: f32,
-    has_clip: u32,
+    smooth: u32,
     content_mask: [f32; 4],
     texture_origin: [f32; 2],
     sharp_scale: [f32; 2],
+    blur_scale: [f32; 4],
+    glow_color: [f32; 4],
+    glow_offset: [f32; 2],
+    has_blur: u32,
+    has_glow: u32,
     clip_bounds: [f32; 4],
     clip_radii: [f32; 4],
+    has_clip: u32,
+    mask_stop_count: u32,
+    pad: [f32; 2],
     mask_line: [f32; 4],
     mask_offsets: [f32; 4],
     mask_alphas: [f32; 4],
-    mask_stop_count: u32,
-    pad: [f32; 3],
 }
 
 impl CompositeParams {
@@ -439,6 +696,11 @@ impl CompositeParams {
                 params.mask_alphas[index] = stop.alpha;
             }
         }
+        if let Some(glow) = effect.glow {
+            let color = Rgba::from(glow.color);
+            params.glow_color = [color.r, color.g, color.b, color.a];
+            params.glow_offset = [glow.offset.x.0, glow.offset.y.0];
+        }
         params
     }
 
@@ -456,6 +718,68 @@ impl CompositeParams {
     fn set_sharp(&mut self, texture_size: [u32; 2]) {
         self.sharp_scale = [1.0 / texture_size[0] as f32, 1.0 / texture_size[1] as f32];
     }
+
+    fn set_blurred(&mut self, image: &Blurred, texture_size: [u32; 2]) {
+        self.has_blur = 1;
+        self.blur_scale[0] = 1.0 / (texture_size[0] as f32 * image.downscale);
+        self.blur_scale[1] = 1.0 / (texture_size[1] as f32 * image.downscale);
+        self.set_smooth(image, SMOOTH_LAYER);
+    }
+
+    fn set_glow(&mut self, image: &Blurred, texture_size: [u32; 2]) {
+        self.has_glow = 1;
+        self.blur_scale[2] = 1.0 / (texture_size[0] as f32 * image.downscale);
+        self.blur_scale[3] = 1.0 / (texture_size[1] as f32 * image.downscale);
+        self.set_smooth(image, SMOOTH_GLOW);
+    }
+
+    /// Images blurred at a lower resolution are magnified through a B-spline.
+    fn set_smooth(&mut self, image: &Blurred, bit: u32) {
+        if image.downscale > 1.0 {
+            self.smooth |= bit;
+        }
+    }
+}
+
+/// Mirrors `BlurParams` in shaders.hlsl.
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct BlurParams {
+    source_scale: [f32; 2],
+    step: [f32; 2],
+    taps: [[f32; 4]; 4],
+    center_weight: f32,
+    tap_count: u32,
+    source_max: [f32; 2],
+    mode: u32,
+    pad: [f32; 3],
+}
+
+impl BlurParams {
+    /// Weights of a Gaussian with standard deviation `sigma`, at most
+    /// [`MAX_PASS_SIGMA`], out to three deviations, with neighbouring taps
+    /// folded into one bilinear sample.
+    fn set_gaussian(&mut self, sigma: f32) {
+        let radius = (sigma * 3.0).ceil() as usize;
+        let weight = |offset: usize| (-((offset * offset) as f32) / (2.0 * sigma * sigma)).exp();
+        let total = 1.0 + 2.0 * (1..=radius).map(weight).sum::<f32>();
+        self.center_weight = 1.0 / total;
+        for (pair, first) in (1..=radius).step_by(2).enumerate() {
+            let (near, far) = (
+                weight(first),
+                if first < radius {
+                    weight(first + 1)
+                } else {
+                    0.0
+                },
+            );
+            let offset = (first as f32 * near + (first + 1) as f32 * far) / (near + far);
+            let register = &mut self.taps[pair / 2];
+            register[(pair % 2) * 2] = offset;
+            register[(pair % 2) * 2 + 1] = (near + far) / total;
+            self.tap_count = pair as u32 + 1;
+        }
+    }
 }
 
 fn rect(bounds: Bounds<ScaledPixels>) -> [f32; 4] {
@@ -467,16 +791,20 @@ fn rect(bounds: Bounds<ScaledPixels>) -> [f32; 4] {
     ]
 }
 
-/// Draws premultiplied colors over the target.
-fn premultiplied_blend_state(device: &ID3D11Device) -> Result<ID3D11BlendState> {
+/// Draws premultiplied colors over the target, or replaces it.
+fn premultiplied_blend_state(device: &ID3D11Device, blend: bool) -> Result<ID3D11BlendState> {
     let mut desc = D3D11_BLEND_DESC::default();
     let target = &mut desc.RenderTarget[0];
-    target.BlendEnable = true.into();
+    target.BlendEnable = blend.into();
     target.BlendOp = D3D11_BLEND_OP_ADD;
     target.BlendOpAlpha = D3D11_BLEND_OP_ADD;
     target.SrcBlend = D3D11_BLEND_ONE;
     target.SrcBlendAlpha = D3D11_BLEND_ONE;
-    target.DestBlend = D3D11_BLEND_INV_SRC_ALPHA;
+    target.DestBlend = if blend {
+        D3D11_BLEND_INV_SRC_ALPHA
+    } else {
+        D3D11_BLEND_ZERO
+    };
     target.DestBlendAlpha = target.DestBlend;
     target.RenderTargetWriteMask = D3D11_COLOR_WRITE_ENABLE_ALL.0 as u8;
     let mut state = None;

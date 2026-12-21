@@ -1457,6 +1457,12 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
 // Layer textures hold premultiplied colors: drawing over a transparent target
 // leaves them so.
 Texture2D<float4> t_layer: register(t4);
+Texture2D<float4> t_layer_blurred: register(t5);
+Texture2D<float4> t_layer_glow: register(t6);
+
+// Bits of `composite_smooth`.
+static const uint SMOOTH_LAYER = 1u;
+static const uint SMOOTH_GLOW = 2u;
 
 cbuffer CompositeParams: register(b2) {
     // The quad to draw, in the layer's coordinates.
@@ -1466,19 +1472,27 @@ cbuffer CompositeParams: register(b2) {
     float4 composite_matrix;
     float2 composite_translation;
     float composite_opacity;
-    uint composite_has_clip;
+    // Which textures were blurred at a lower resolution: see SMOOTH_*.
+    uint composite_smooth;
     float4 composite_content_mask;
     // Where the layer's textures start, in the layer's coordinates, and the
-    // texture coordinates per layer pixel.
+    // texture coordinates per layer pixel of the sharp texture.
     float2 composite_texture_origin;
     float2 composite_sharp_scale;
+    // Texture coordinates per layer pixel of the blurred (xy) and glow (zw) textures.
+    float4 composite_blur_scale;
+    float4 composite_glow_color;
+    float2 composite_glow_offset;
+    uint composite_has_blur;
+    uint composite_has_glow;
     float4 composite_clip_bounds;
     float4 composite_clip_radii;
+    uint composite_has_clip;
+    uint composite_mask_stop_count;
+    float2 composite_pad;
     float4 composite_mask_line;
     float4 composite_mask_offsets;
     float4 composite_mask_alphas;
-    uint composite_mask_stop_count;
-    float3 composite_pad;
 };
 
 struct CompositeFragmentInput {
@@ -1539,10 +1553,107 @@ float composite_mask(float2 local) {
     return alpha;
 }
 
+// A cubic B-spline read in four bilinear samples. Images blurred at a lower
+// resolution are magnified with it: bilinear magnification leaves creases at
+// the texel boundaries that read as blocks.
+float4 sample_smooth(Texture2D<float4> source, float2 uv, float2 max_uv) {
+    float2 size;
+    source.GetDimensions(size.x, size.y);
+    float2 coordinate = uv * size - 0.5;
+    float2 index = floor(coordinate);
+    float2 f = coordinate - index;
+    float2 f2 = f * f;
+    float2 f3 = f2 * f;
+    float2 w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    float2 w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    float2 w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    float2 w3 = f3 / 6.0;
+    float2 g0 = w0 + w1;
+    float2 g1 = w2 + w3;
+    float2 p0 = min((index - 0.5 + w1 / g0) / size, max_uv);
+    float2 p1 = min((index + 1.5 + w3 / g1) / size, max_uv);
+    return g0.y * (g0.x * source.SampleLevel(s_sprite, p0, 0.0)
+            + g1.x * source.SampleLevel(s_sprite, float2(p1.x, p0.y), 0.0))
+        + g1.y * (g0.x * source.SampleLevel(s_sprite, float2(p0.x, p1.y), 0.0)
+            + g1.x * source.SampleLevel(s_sprite, p1, 0.0));
+}
+
 float4 effect_composite_fragment(CompositeFragmentInput input): SV_Target {
     float2 local = input.local;
     float alpha = composite_opacity * composite_mask(local) * composite_coverage(local);
 
     float2 texel = local - composite_texture_origin;
-    return t_layer.SampleLevel(s_sprite, texel * composite_sharp_scale, 0.0) * alpha;
+    float4 color;
+    if (composite_has_blur != 0u) {
+        float2 uv = texel * composite_blur_scale.xy;
+        color = (composite_smooth & SMOOTH_LAYER) != 0u
+            ? sample_smooth(t_layer_blurred, uv, float2(1.0, 1.0))
+            : t_layer_blurred.SampleLevel(s_sprite, uv, 0.0);
+    } else {
+        color = t_layer.SampleLevel(s_sprite, texel * composite_sharp_scale, 0.0);
+    }
+    if (composite_has_glow != 0u) {
+        float2 glow_uv = (texel - composite_glow_offset) * composite_blur_scale.zw;
+        float4 glow_sample = (composite_smooth & SMOOTH_GLOW) != 0u
+            ? sample_smooth(t_layer_glow, glow_uv, float2(1.0, 1.0))
+            : t_layer_glow.SampleLevel(s_sprite, glow_uv, 0.0);
+        float glow = glow_sample.a * composite_glow_color.a;
+        color += (1.0 - color.a) * float4(composite_glow_color.rgb * glow, glow);
+    }
+    return color * alpha;
+}
+
+cbuffer BlurParams: register(b3) {
+    // Source texture coordinates per target pixel, and per tap offset along
+    // the blur's axis.
+    float2 blur_source_scale;
+    float2 blur_step;
+    // Pairs of taps folded into one bilinear sample each, as (offset, weight),
+    // two to a register. Each is read on both sides of the center.
+    float4 blur_taps[4];
+    float blur_center_weight;
+    uint blur_tap_count;
+    // The last texture coordinates the source covers.
+    float2 blur_source_max;
+    // BLUR_DOWNSAMPLE draws the source at half its size with a [1 3 3 1] tent
+    // on each axis; `blur_step` then holds one source texel.
+    uint blur_mode;
+    float3 blur_pad;
+};
+
+static const uint BLUR_DOWNSAMPLE = 1u;
+
+struct BlurFragmentInput {
+    float4 position: SV_Position;
+};
+
+// One triangle that covers the viewport.
+BlurFragmentInput effect_blur_vertex(uint vertex_id: SV_VertexID) {
+    float2 corner = float2(float((vertex_id << 1u) & 2u), float(vertex_id & 2u));
+    BlurFragmentInput output;
+    output.position = float4(corner * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0);
+    return output;
+}
+
+float4 blur_sample(float2 uv) {
+    return t_layer.SampleLevel(s_sprite, min(uv, blur_source_max), 0.0);
+}
+
+float4 effect_blur_fragment(BlurFragmentInput input): SV_Target {
+    float2 uv = input.position.xy * blur_source_scale;
+    if (blur_mode == BLUR_DOWNSAMPLE) {
+        // Four bilinear samples 0.75 texels off the center weigh the 4x4
+        // texels around it as the tent's product.
+        float2 d = 0.75 * blur_step;
+        return 0.25 * (blur_sample(uv - d) + blur_sample(uv + d)
+            + blur_sample(uv + float2(d.x, -d.y)) + blur_sample(uv + float2(-d.x, d.y)));
+    }
+    float4 color = blur_sample(uv) * blur_center_weight;
+    for (uint i = 0u; i < blur_tap_count; i++) {
+        float4 pair = blur_taps[i >> 1u];
+        float2 tap = (i & 1u) != 0u ? pair.zw : pair.xy;
+        float2 offset = blur_step * tap.x;
+        color += (blur_sample(uv + offset) + blur_sample(uv - offset)) * tap.y;
+    }
+    return color;
 }

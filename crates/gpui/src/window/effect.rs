@@ -9,8 +9,8 @@ impl Window {
     /// `effect` are relative to `bounds`, which the clip fills.
     ///
     /// The current content mask clips the composited layer. What `f` paints is
-    /// only clipped to about the part that can show through it once
-    /// transformed.
+    /// only clipped to about the part that can show through it once blurred and
+    /// transformed, so that blur at the mask's edge has what lies beyond.
     /// Text inside a layer is antialiased in grayscale.
     ///
     /// Elements `f` paints must be prepainted in [`Self::prepaint_effect`] with

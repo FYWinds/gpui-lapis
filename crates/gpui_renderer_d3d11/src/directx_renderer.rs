@@ -2020,6 +2020,7 @@ pub(crate) mod shader_resources {
         SubpixelSprite,
         PolychromeSprite,
         EffectComposite,
+        EffectBlur,
     }
 
     #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -2070,6 +2071,8 @@ pub(crate) mod shader_resources {
             (ShaderModule::EffectComposite, ShaderStage::Fragment) => {
                 compiled_shader!("effect_composite_ps")
             }
+            (ShaderModule::EffectBlur, ShaderStage::Vertex) => compiled_shader!("effect_blur_vs"),
+            (ShaderModule::EffectBlur, ShaderStage::Fragment) => compiled_shader!("effect_blur_ps"),
         };
         // The build script emits empty placeholders when it cannot run fxc.exe.
         anyhow::ensure!(

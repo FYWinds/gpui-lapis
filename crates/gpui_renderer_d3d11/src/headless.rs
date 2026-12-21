@@ -47,6 +47,11 @@ impl D3D11HeadlessRenderer {
     }
 
     #[cfg(test)]
+    pub(crate) fn renderer(&mut self) -> &mut D3D11Renderer {
+        &mut self.renderer
+    }
+
+    #[cfg(test)]
     fn render_target(&self) -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Texture2D> {
         self.renderer.render_target()
     }
