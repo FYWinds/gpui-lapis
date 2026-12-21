@@ -1,6 +1,6 @@
 //! Layer effects: a subtree drawn into a texture of its own and composited with
-//! a blur, a glow, a rounded clip, a gradient mask, group opacity and
-//! a transform.
+//! a blur, a glow, a rounded clip, a gradient mask, group opacity, a blend mode,
+//! a blurred backdrop and a transform.
 
 use std::rc::Rc;
 
@@ -17,8 +17,8 @@ pub const MAX_MASK_STOPS: usize = 4;
 ///
 /// Lengths are logical pixels and points are relative to the bounds the effect
 /// is painted with. The steps follow CSS: blur and glow first, then the clip,
-/// the mask and the opacity, all in the subtree's own coordinates, and the
-/// transform last.
+/// the mask, the opacity and the blend mode, all in the subtree's own
+/// coordinates, and the transform last. The backdrop is drawn under the subtree.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Effect {
     /// Group opacity.
@@ -33,6 +33,10 @@ pub struct Effect {
     pub mask: Option<LinearMask>,
     /// A blurred, tinted copy of the subtree drawn under it.
     pub glow: Option<Glow>,
+    /// Blurs what is behind the bounds, like CSS `backdrop-filter`.
+    pub backdrop: Option<Backdrop>,
+    /// How the subtree's colors combine with what is behind it.
+    pub blend: BlendMode,
 }
 
 impl Default for Effect {
@@ -44,6 +48,8 @@ impl Default for Effect {
             clip: None,
             mask: None,
             glow: None,
+            backdrop: None,
+            blend: BlendMode::Normal,
         }
     }
 }
@@ -109,6 +115,18 @@ impl Effect {
         self
     }
 
+    /// Blurs what is behind the bounds.
+    pub fn backdrop(mut self, backdrop: Backdrop) -> Self {
+        self.backdrop = Some(backdrop);
+        self
+    }
+
+    /// Combines the subtree with what is behind it in this mode.
+    pub fn blend(mut self, mode: BlendMode) -> Self {
+        self.blend = mode;
+        self
+    }
+
     /// Whether compositing with this effect looks the same as painting directly.
     pub fn is_identity(&self) -> bool {
         self.opacity >= 1.0
@@ -117,6 +135,8 @@ impl Effect {
             && self.clip.is_none()
             && self.mask.is_none()
             && self.glow.is_none()
+            && self.backdrop.is_none()
+            && self.blend == BlendMode::Normal
     }
 
     pub(crate) fn to_paint(
@@ -162,6 +182,19 @@ impl Effect {
                 blur: glow.blur.scale(scale_factor),
                 offset: glow.offset.scale(scale_factor),
             }),
+            backdrop: self.backdrop.map(|backdrop| PaintBackdrop {
+                blur: backdrop.blur.scale(scale_factor),
+                saturation: backdrop.saturation,
+                black: backdrop.black,
+                white: backdrop.white,
+                tint: backdrop.tint,
+                corner_radii: backdrop
+                    .corner_radii
+                    .clamp_radii_for_quad_size(bounds.size)
+                    .scale(scale_factor),
+                noise: backdrop.noise,
+            }),
+            blend: self.blend,
         }
     }
 }
@@ -256,11 +289,64 @@ pub struct Glow {
     pub offset: Point<Pixels>,
 }
 
+/// Frosted glass made of what is behind the bounds, drawn under the subtree.
+/// Steps run in this order: blur, saturation, `black..white`, tint, noise.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Backdrop {
+    /// Standard deviation of the blur.
+    pub blur: Pixels,
+    /// Like CSS `saturate()`: 1 keeps the colors.
+    pub saturation: f32,
+    /// What black behind becomes: each channel is mapped from 0..1 to
+    /// `black..white`. 0 and 1 keep the colors; `white` alone is CSS
+    /// `brightness()`.
+    pub black: f32,
+    /// What white behind becomes.
+    pub white: f32,
+    /// Mixed into the material by its alpha.
+    pub tint: Hsla,
+    /// Corners of the material, which fills the bounds.
+    pub corner_radii: Corners<Pixels>,
+    /// Amplitude of a fixed per-pixel noise, in color units: 0.004 is one
+    /// step of an 8-bit channel.
+    pub noise: f32,
+}
+
+impl Default for Backdrop {
+    fn default() -> Self {
+        Self {
+            blur: Pixels::ZERO,
+            saturation: 1.0,
+            black: 0.0,
+            white: 1.0,
+            tint: Hsla::transparent_black(),
+            corner_radii: Corners::default(),
+            noise: 0.0,
+        }
+    }
+}
+
+/// How a layer's colors combine with what is behind it, as in CSS
+/// `mix-blend-mode`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum BlendMode {
+    /// Drawn over.
+    #[default]
+    Normal = 0,
+    /// Darkens.
+    Multiply = 1,
+    /// Lightens.
+    Screen = 2,
+    /// Multiply or screen depending on what is behind.
+    Overlay = 3,
+}
+
 /// An [`Effect`] in device pixels, as recorded in a scene.
 #[derive(Clone, Copy, Debug)]
 #[expect(missing_docs)]
 pub struct PaintEffect {
-    /// The layer's box: the clip fills it.
+    /// The layer's box: the clip and the backdrop fill it.
     pub bounds: Bounds<ScaledPixels>,
     /// Clips the composited layer.
     pub content_mask: ContentMask<ScaledPixels>,
@@ -271,9 +357,22 @@ pub struct PaintEffect {
     pub clip: Option<Corners<ScaledPixels>>,
     pub mask: Option<PaintMask>,
     pub glow: Option<PaintGlow>,
+    pub backdrop: Option<PaintBackdrop>,
+    pub blend: BlendMode,
 }
 
 impl PaintEffect {
+    /// Whether the layer is composited with what is behind it, rather than
+    /// drawn over it.
+    pub fn reads_backdrop(&self) -> bool {
+        self.backdrop.is_some() || self.blend != BlendMode::Normal
+    }
+
+    /// Where the layer's box lands once transformed.
+    pub fn transformed_bounds(&self) -> Bounds<ScaledPixels> {
+        self.transform.transform_bounds(self.bounds)
+    }
+
     /// How far blur and glow carry the subtree's pixels, plus one pixel that
     /// keeps transparent texels around it for bilinear sampling.
     pub(crate) fn spread(&self) -> ScaledPixels {
@@ -317,6 +416,26 @@ pub struct PaintGlow {
     pub offset: Point<ScaledPixels>,
 }
 
+/// A [`Backdrop`] in device pixels.
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs)]
+pub struct PaintBackdrop {
+    pub blur: ScaledPixels,
+    pub saturation: f32,
+    pub black: f32,
+    pub white: f32,
+    pub tint: Hsla,
+    pub corner_radii: Corners<ScaledPixels>,
+    pub noise: f32,
+}
+
+impl PaintBackdrop {
+    /// How far outside the bounds the material reads what is behind.
+    pub fn read_spread(&self) -> ScaledPixels {
+        ScaledPixels((self.blur.0 * 3.0).ceil())
+    }
+}
+
 /// Where an effect layer is composited among the primitives of a scene.
 #[derive(Clone, Copy, Debug)]
 pub struct EffectLayer {
@@ -324,7 +443,7 @@ pub struct EffectLayer {
     pub order: DrawOrder,
     /// Index of the layer's content in the frame's [`crate::Scene::effect_contents`].
     pub content: usize,
-    /// What the composited layer covers, in the coordinates it is
+    /// What the composited layer covers or reads, in the coordinates it is
     /// composited in.
     pub bounds: Bounds<ScaledPixels>,
     /// Clips the composited layer.
@@ -338,7 +457,7 @@ pub struct EffectContent {
     /// How the layer is composited.
     pub effect: Rc<PaintEffect>,
     /// The part of the subtree drawn into the layer's texture, in whole device
-    /// pixels and window coordinates. Empty when nothing is drawn.
+    /// pixels and window coordinates. Empty when only the backdrop is drawn.
     pub texture_bounds: Bounds<ScaledPixels>,
 }
 

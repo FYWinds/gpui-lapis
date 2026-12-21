@@ -6,7 +6,7 @@ const LAYER_CLIP_STEP: f32 = 256.0;
 
 impl Window {
     /// Paints what `f` paints into a layer composited with `effect`. Points in
-    /// `effect` are relative to `bounds`, which the clip fills.
+    /// `effect` are relative to `bounds`, which the clip and the backdrop fill.
     ///
     /// The current content mask clips the composited layer. What `f` paints is
     /// only clipped to about the part that can show through it once blurred and

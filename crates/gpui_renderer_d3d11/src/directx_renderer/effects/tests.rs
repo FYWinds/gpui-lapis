@@ -2,9 +2,9 @@ use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, BgraImage, Context, Corners, DevicePixels, Effect, HeadlessAppContext, IntoElement,
-    ParentElement as _, PlatformAtlas, PlatformHeadlessRenderer, Render, Scene, Size, Styled as _,
-    Window, WindowHandle, blue, div, px, red, size, with_effect,
+    AnyElement, Backdrop, BgraImage, Context, Corners, DevicePixels, Effect, HeadlessAppContext,
+    IntoElement, ParentElement as _, PlatformAtlas, PlatformHeadlessRenderer, Render, Scene, Size,
+    Styled as _, Window, WindowHandle, blue, div, px, red, size, with_effect,
 };
 
 use super::POOL_IDLE_LIFETIME;
@@ -100,6 +100,28 @@ fn pixel(image: &BgraImage, x: f32, y: f32) -> [u8; 3] {
 const RED: [u8; 3] = [255, 0, 0];
 const BLUE: [u8; 3] = [0, 0, 255];
 
+#[test]
+fn backdrop_sliding_out_of_the_window_blurs_any_strip_left() {
+    let mut stage = Stage::new();
+    for sigma in [3.0, 14.0, 60.0] {
+        // The read region ends at the bounds plus three deviations; from there
+        // on, a strip of a few pixels is all that is inside the window.
+        for step in 0..40 {
+            let top = 100.0 + sigma * 3.0 - step as f32 * 0.5;
+            stage.draw(move || {
+                let glass = with_effect(
+                    div().absolute().left_0().top(px(top)).size(px(50.)),
+                    Effect::new().backdrop(Backdrop {
+                        blur: px(sigma),
+                        ..Backdrop::default()
+                    }),
+                );
+                div().size_full().bg(red()).child(glass).into_any_element()
+            });
+        }
+    }
+}
+
 /// Draws `capsule` over red and checks that it is a blue capsule.
 fn assert_capsule(capsule: impl Fn() -> AnyElement + 'static) {
     let image = Stage::new().draw(move || {
@@ -126,6 +148,42 @@ fn oversized_clip_radii_make_a_capsule() {
         let effect = Effect::new().clip(Corners::all(px(9999.)));
         with_effect(div().size_full().bg(blue()), effect).into_any_element()
     });
+}
+
+#[test]
+fn oversized_backdrop_radii_make_a_capsule() {
+    assert_capsule(|| {
+        let effect = Effect::new().backdrop(Backdrop {
+            tint: blue(),
+            corner_radii: Corners::all(px(9999.)),
+            ..Backdrop::default()
+        });
+        with_effect(div().size_full(), effect).into_any_element()
+    });
+}
+
+#[test]
+fn glass_fades_with_the_opacity_it_inherits() {
+    let mut stage = Stage::new();
+    for (opacity, expected) in [(0.0, RED), (0.5, [128, 0, 128]), (1.0, BLUE)] {
+        let image = stage.draw(move || {
+            let glass = Effect::new().backdrop(Backdrop {
+                tint: blue(),
+                ..Backdrop::default()
+            });
+            let group = div()
+                .size_full()
+                .opacity(opacity)
+                .child(with_effect(div().size_full(), glass));
+            div().size_full().bg(red()).child(group).into_any_element()
+        });
+        let color = pixel(&image, 50., 50.);
+        let close = |(a, b): (&u8, u8)| a.abs_diff(b) <= 1;
+        assert!(
+            color.iter().zip(expected).all(close),
+            "{opacity}: {color:?}"
+        );
+    }
 }
 
 #[test]

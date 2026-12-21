@@ -76,7 +76,7 @@ impl Scene {
 }
 
 /// Sets the part of the layer's subtree that is drawn into its texture and
-/// returns what the composited layer covers, or `None` if it draws
+/// returns what the composited layer covers or reads, or `None` if it draws
 /// nothing.
 fn layer_bounds(content: &mut EffectContent) -> Option<Bounds<ScaledPixels>> {
     let effect = &content.effect;
@@ -96,14 +96,22 @@ fn layer_bounds(content: &mut EffectContent) -> Option<Bounds<ScaledPixels>> {
         .dilate(effect.spread())
         .intersect(&visible)
         .intersect(&Bounds::centered_at(visible.center(), largest));
-    if subtree.is_empty() || texture.is_empty() {
+    let mut covered = Bounds::default();
+    if !subtree.is_empty() && !texture.is_empty() {
+        content.texture_bounds = snap_outward(texture);
+        covered = content.texture_bounds;
+    }
+    if effect.backdrop.is_some() {
+        covered = covered.join(&effect.bounds);
+    }
+    if covered.is_empty() {
         return None;
     }
-    content.texture_bounds = snap_outward(texture);
-    let covered = effect
-        .transform
-        .transform_bounds(content.texture_bounds)
-        .intersect(&effect.content_mask.bounds);
+    let mut covered = effect.transform.transform_bounds(covered);
+    if let Some(backdrop) = effect.backdrop {
+        covered = covered.dilate(backdrop.read_spread());
+    }
+    let covered = covered.intersect(&effect.content_mask.bounds);
     (!covered.is_empty()).then_some(covered)
 }
 

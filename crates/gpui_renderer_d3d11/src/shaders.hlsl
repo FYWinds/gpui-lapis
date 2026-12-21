@@ -1459,10 +1459,16 @@ float4 polychrome_sprite_fragment(PolychromeSpriteFragmentInput input): SV_Targe
 Texture2D<float4> t_layer: register(t4);
 Texture2D<float4> t_layer_blurred: register(t5);
 Texture2D<float4> t_layer_glow: register(t6);
+Texture2D<float4> t_backdrop: register(t7);
+
+static const uint COMPOSITE_OVER = 0u;
+static const uint COMPOSITE_BACKDROP = 1u;
+static const uint COMPOSITE_BLEND = 2u;
 
 // Bits of `composite_smooth`.
 static const uint SMOOTH_LAYER = 1u;
 static const uint SMOOTH_GLOW = 2u;
+static const uint SMOOTH_BACKDROP = 4u;
 
 cbuffer CompositeParams: register(b2) {
     // The quad to draw, in the layer's coordinates.
@@ -1472,8 +1478,7 @@ cbuffer CompositeParams: register(b2) {
     float4 composite_matrix;
     float2 composite_translation;
     float composite_opacity;
-    // Which textures were blurred at a lower resolution: see SMOOTH_*.
-    uint composite_smooth;
+    uint composite_mode;
     float4 composite_content_mask;
     // Where the layer's textures start, in the layer's coordinates, and the
     // texture coordinates per layer pixel of the sharp texture.
@@ -1489,10 +1494,23 @@ cbuffer CompositeParams: register(b2) {
     float4 composite_clip_radii;
     uint composite_has_clip;
     uint composite_mask_stop_count;
-    float2 composite_pad;
+    uint composite_blend_mode;
+    float composite_saturation;
     float4 composite_mask_line;
     float4 composite_mask_offsets;
     float4 composite_mask_alphas;
+    // Where the backdrop texture starts in window coordinates, its texture
+    // coordinates per window pixel, and the last texture coordinates it covers.
+    float2 composite_backdrop_origin;
+    float2 composite_backdrop_scale;
+    float2 composite_backdrop_max;
+    // What black and white behind become.
+    float2 composite_tone;
+    float4 composite_tint;
+    float composite_noise;
+    // Which textures were blurred at a lower resolution: see SMOOTH_*.
+    uint composite_smooth;
+    float2 composite_pad;
 };
 
 struct CompositeFragmentInput {
@@ -1578,9 +1596,55 @@ float4 sample_smooth(Texture2D<float4> source, float2 uv, float2 max_uv) {
             + g1.x * source.SampleLevel(s_sprite, p1, 0.0));
 }
 
+float4 composite_backdrop_sample(float2 window) {
+    float2 uv = (window - composite_backdrop_origin) * composite_backdrop_scale;
+    if ((composite_smooth & SMOOTH_BACKDROP) != 0u) {
+        return sample_smooth(t_backdrop, uv, composite_backdrop_max);
+    }
+    return t_backdrop.SampleLevel(s_sprite, min(uv, composite_backdrop_max), 0.0);
+}
+
+float3 unpremultiply(float4 color) {
+    return color.rgb / max(color.a, 1e-5);
+}
+
+// What is behind, already blurred, as frosted glass.
+float4 composite_material(float2 local, float2 window) {
+    float4 backdrop = composite_backdrop_sample(window);
+    float3 behind = unpremultiply(backdrop);
+    float luma = dot(behind, GRAYSCALE_FACTORS);
+    float3 color = saturate(lerp(luma.xxx, behind, composite_saturation));
+    color = lerp(composite_tone.xxx, composite_tone.yyy, color);
+    color = lerp(color, composite_tint.rgb, composite_tint.a);
+
+    float4 material = float4(color * backdrop.a, backdrop.a);
+    if (composite_noise > 0.0) {
+        float noise = frac(52.9829189 * frac(dot(window, float2(0.06711056, 0.00583715))));
+        material.rgb += (noise * 2.0 - 1.0) * composite_noise * material.a;
+    }
+    return saturate(material) * composite_coverage(local);
+}
+
+float3 blend_colors(float3 below, float3 above) {
+    switch (composite_blend_mode) {
+        case 1u:
+            return below * above;
+        case 2u:
+            return below + above - below * above;
+        default:
+            return lerp(2.0 * below * above, 1.0 - 2.0 * (1.0 - below) * (1.0 - above), step(0.5, below));
+    }
+}
+
 float4 effect_composite_fragment(CompositeFragmentInput input): SV_Target {
     float2 local = input.local;
-    float alpha = composite_opacity * composite_mask(local) * composite_coverage(local);
+    float2 window = scene_position(input.position);
+    float alpha = composite_opacity * composite_mask(local);
+
+    if (composite_mode == COMPOSITE_BACKDROP) {
+        return composite_material(local, window) * alpha;
+    }
+    alpha *= composite_coverage(local);
 
     float2 texel = local - composite_texture_origin;
     float4 color;
@@ -1600,7 +1664,15 @@ float4 effect_composite_fragment(CompositeFragmentInput input): SV_Target {
         float glow = glow_sample.a * composite_glow_color.a;
         color += (1.0 - color.a) * float4(composite_glow_color.rgb * glow, glow);
     }
-    return color * alpha;
+    color *= alpha;
+
+    if (composite_mode == COMPOSITE_BLEND) {
+        float4 backdrop = composite_backdrop_sample(window);
+        float3 above = unpremultiply(color);
+        float3 mixed = lerp(above, blend_colors(unpremultiply(backdrop), above), backdrop.a);
+        color.rgb = mixed * color.a;
+    }
+    return color;
 }
 
 cbuffer BlurParams: register(b3) {
