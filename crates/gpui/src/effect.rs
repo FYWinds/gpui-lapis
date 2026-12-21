@@ -1,24 +1,31 @@
 //! Layer effects: a subtree drawn into a texture of its own and composited with
 //! a blur, a glow, a rounded clip, a gradient mask, group opacity, a blend mode,
-//! a blurred backdrop and a transform.
+//! a blurred backdrop and a transform. Also quads filled by a fragment shader the
+//! application supplies.
 
 use std::{
     collections::HashMap,
+    hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicU64, Ordering},
     },
+    time::Duration,
 };
 
 use crate::{
     AbsoluteLength, AnyElement, App, Bounds, ContentMask, Corners, DefiniteLength, DrawOrder,
     Element, ElementId, EntityId, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
-    Pixels, Point, Radians, ScaledPixels, TransformationMatrix, Window, point, relative, size,
+    Pixels, Point, Radians, ScaledPixels, SharedString, TransformationMatrix, Window, point,
+    relative, size,
 };
 
 /// The most stops a [`LinearMask`] has.
 pub const MAX_MASK_STOPS: usize = 4;
+
+/// How many `float4` parameters a [`CustomShader`] receives.
+pub const SHADER_PARAMS: usize = 16;
 
 /// How a subtree is composited into what is behind it.
 ///
@@ -874,6 +881,88 @@ pub struct EffectContent {
     /// The part of the subtree drawn into the layer's texture, in whole device
     /// pixels and window coordinates. Empty when only the backdrop is drawn.
     pub texture_bounds: Bounds<ScaledPixels>,
+}
+
+/// A fragment shader the application supplies.
+///
+/// On Windows the source is HLSL (shader model 4.1) defining
+/// `float4 shade(ShaderInput input)`, which returns a color in sRGB with
+/// straight alpha. gpui declares `ShaderInput` (`position` and `size` in device
+/// pixels relative to the bounds, `uv` from 0 to 1, `time` in seconds) and
+/// `float4 params[16]`. Other platforms don't draw it.
+#[derive(Clone, Debug)]
+pub struct CustomShader {
+    id: u64,
+    source: SharedString,
+}
+
+impl CustomShader {
+    /// Wraps HLSL source. Shaders with the same source are compiled once.
+    pub fn new(source: impl Into<SharedString>) -> Self {
+        let source = source.into();
+        let mut hasher = DefaultHasher::new();
+        source.hash(&mut hasher);
+        Self {
+            id: hasher.finish(),
+            source,
+        }
+    }
+
+    /// Identifies the source.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The HLSL source.
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+}
+
+/// What a [`CustomShader`] reads besides the pixel position.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct ShaderUniforms {
+    /// Free parameters, the shader's `params`.
+    pub params: [[f32; 4]; SHADER_PARAMS],
+    /// The shader's `time`, in seconds, when the quad is painted.
+    pub time: f32,
+    /// How fast `time` advances by itself, in seconds per second. While it is
+    /// not zero the window presents every frame without the view redrawing.
+    pub time_rate: f32,
+}
+
+/// A quad filled by a [`CustomShader`].
+#[derive(Clone, Debug)]
+#[expect(missing_docs)]
+pub struct PaintShader {
+    pub order: DrawOrder,
+    pub bounds: Bounds<ScaledPixels>,
+    pub content_mask: ContentMask<ScaledPixels>,
+    pub corner_radii: Corners<ScaledPixels>,
+    pub opacity: f32,
+    pub shader: CustomShader,
+    pub params: [[f32; 4]; SHADER_PARAMS],
+    /// The shader's `time` for the frame being presented.
+    pub time: f32,
+    pub(crate) time_rate: f32,
+    /// When `time` was current, on the window's animation clock.
+    pub(crate) painted_at: Duration,
+}
+
+impl PaintShader {
+    pub(crate) fn advance(&mut self, elapsed: Duration) {
+        if self.time_rate != 0.0 {
+            let since_paint = elapsed.saturating_sub(self.painted_at).as_secs_f32();
+            self.time += self.time_rate * since_paint;
+            self.painted_at = elapsed;
+        }
+    }
+}
+
+impl From<PaintShader> for crate::Primitive {
+    fn from(shader: PaintShader) -> Self {
+        crate::Primitive::Shader(Rc::new(shader))
+    }
 }
 
 /// Paints `child` into a layer that is composited with `effect`. The layer's

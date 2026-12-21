@@ -67,6 +67,7 @@ use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+pub use effects::compile_shader;
 use effects::{EffectRenderer, OpaqueQuads};
 
 mod effects;
@@ -632,6 +633,7 @@ impl D3D11Renderer {
                 PrimitiveBatch::Surfaces(range) => self.draw_surfaces(&scene.surfaces[range]),
                 // Native views are only composited on macOS.
                 PrimitiveBatch::NativeViews(_) => Ok(()),
+                PrimitiveBatch::Shaders(range) => self.draw_shaders(&scene.shaders[range]),
                 PrimitiveBatch::Effects(range) => {
                     self.draw_effects(root, scene, &scene.effects[range], target, &mut opaque)
                 }

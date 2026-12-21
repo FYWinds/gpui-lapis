@@ -10,8 +10,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AtlasTextureId, AtlasTile, Background, Bounds, Corners, Edges, EffectContent, EffectLayer,
-    Hsla, PaintEffect, Path, PathCurve, PathTile, Pixels, Point, ScaledPixels, TimedTransformation,
-    TransformationMatrix, path::PathTiles,
+    Hsla, PaintEffect, PaintShader, Path, PathCurve, PathTile, Pixels, Point, ScaledPixels,
+    TimedTransformation, TransformationMatrix, path::PathTiles,
 };
 use smallvec::SmallVec;
 use std::{
@@ -95,6 +95,7 @@ pub struct Scene {
     pub polychrome_sprites: Vec<PolychromeSprite>,
     pub surfaces: Vec<PaintSurface>,
     pub native_views: Vec<PaintNativeView>,
+    pub shaders: Vec<PaintShader>,
     pub effects: Vec<EffectLayer>,
     animations: Vec<SpriteAnimation>,
     /// Effect layers of the frame, kept by its root scene.
@@ -121,6 +122,7 @@ impl Scene {
         self.polychrome_sprites.clear();
         self.surfaces.clear();
         self.native_views.clear();
+        self.shaders.clear();
         self.effects.clear();
         self.animations.clear();
         self.effect_contents.clear();
@@ -151,6 +153,14 @@ impl Scene {
     /// its animations need a frame: `None` when nothing in it animates, and
     /// zero when an animation wants every frame.
     pub(crate) fn animation_frame_interval(&self) -> Option<Duration> {
+        let shaders_animate = self
+            .shaders
+            .iter()
+            .chain(self.effect_contents.iter().flat_map(|c| &c.scene.shaders))
+            .any(|shader| shader.time_rate != 0.0);
+        if shaders_animate {
+            return Some(Duration::ZERO);
+        }
         self.animations
             .iter()
             .map(|animation| {
@@ -172,6 +182,14 @@ impl Scene {
             let pose = animation.transformation.at(elapsed);
             sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
+        }
+        let contents = self.effect_contents.iter_mut();
+        for shader in self
+            .shaders
+            .iter_mut()
+            .chain(contents.flat_map(|c| &mut c.scene.shaders))
+        {
+            shader.advance(elapsed);
         }
     }
 
@@ -369,6 +387,10 @@ impl Scene {
                 order,
                 ..*native_view
             }),
+            Primitive::Shader(shader) => self.shaders.push(PaintShader {
+                order,
+                ..PaintShader::clone(shader)
+            }),
             Primitive::Effect(effect) => self.effects.push(EffectLayer { order, ..*effect }),
         }
     }
@@ -478,6 +500,7 @@ impl Scene {
         self.surfaces.sort_by_key(|surface| surface.order);
         self.native_views
             .sort_by_key(|native_view| native_view.order);
+        self.shaders.sort_by_key(|shader| shader.order);
         self.effects.sort_by_key(|effect| effect.order);
         self.keep_first_painted_native_views();
 
@@ -546,6 +569,8 @@ impl Scene {
             surfaces_iter: self.surfaces.iter().peekable(),
             native_views_start: 0,
             native_views_iter: self.native_views.iter().peekable(),
+            shaders_start: 0,
+            shaders_iter: self.shaders.iter().peekable(),
             effects_start: 0,
             effects_iter: self.effects.iter().peekable(),
         }
@@ -622,6 +647,7 @@ enum PrimitiveKind {
     PolychromeSprite,
     Surface,
     NativeView,
+    Shader,
     Effect,
 }
 
@@ -643,6 +669,7 @@ impl PrimitiveKind {
             | Self::Underline
             | Self::Surface
             | Self::NativeView
+            | Self::Shader
             | Self::Effect) => kind,
         }
     }
@@ -678,6 +705,7 @@ pub enum Primitive {
     PolychromeSprite(PolychromeSprite),
     Surface(PaintSurface),
     NativeView(PaintNativeView),
+    Shader(Rc<PaintShader>),
     Effect(EffectLayer),
 }
 
@@ -694,6 +722,7 @@ impl Primitive {
             Primitive::PolychromeSprite(_) => PrimitiveKind::PolychromeSprite,
             Primitive::Surface(_) => PrimitiveKind::Surface,
             Primitive::NativeView(_) => PrimitiveKind::NativeView,
+            Primitive::Shader(_) => PrimitiveKind::Shader,
             Primitive::Effect(_) => PrimitiveKind::Effect,
         }
     }
@@ -709,6 +738,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.bounds,
             Primitive::Surface(surface) => &surface.bounds,
             Primitive::NativeView(native_view) => &native_view.bounds,
+            Primitive::Shader(shader) => &shader.bounds,
             Primitive::Effect(effect) => &effect.bounds,
         }
     }
@@ -724,6 +754,7 @@ impl Primitive {
             | Primitive::PolychromeSprite(_)
             | Primitive::Surface(_)
             | Primitive::NativeView(_)
+            | Primitive::Shader(_)
             | Primitive::Effect(_) => TransformationMatrix::unit(),
         }
     }
@@ -745,6 +776,7 @@ impl Primitive {
             Primitive::PolychromeSprite(sprite) => &sprite.content_mask,
             Primitive::Surface(surface) => &surface.content_mask,
             Primitive::NativeView(native_view) => &native_view.content_mask,
+            Primitive::Shader(shader) => &shader.content_mask,
             Primitive::Effect(effect) => &effect.content_mask,
         }
     }
@@ -776,6 +808,8 @@ struct BatchIterator<'a> {
     surfaces_iter: Peekable<slice::Iter<'a, PaintSurface>>,
     native_views_start: usize,
     native_views_iter: Peekable<slice::Iter<'a, PaintNativeView>>,
+    shaders_start: usize,
+    shaders_iter: Peekable<slice::Iter<'a, PaintShader>>,
     effects_start: usize,
     effects_iter: Peekable<slice::Iter<'a, EffectLayer>>,
 }
@@ -819,6 +853,10 @@ impl<'a> Iterator for BatchIterator<'a> {
                     .peek()
                     .map(|native_view| native_view.order),
                 PrimitiveKind::NativeView,
+            ),
+            (
+                self.shaders_iter.peek().map(|shader| shader.order),
+                PrimitiveKind::Shader,
             ),
             (
                 self.effects_iter.peek().map(|effect| effect.order),
@@ -985,6 +1023,20 @@ impl<'a> Iterator for BatchIterator<'a> {
                     native_views_start..native_views_end,
                 ))
             }
+            PrimitiveKind::Shader => {
+                let shaders_start = self.shaders_start;
+                let mut shaders_end = shaders_start + 1;
+                self.shaders_iter.next();
+                while self
+                    .shaders_iter
+                    .next_if(|shader| (shader.order, batch_kind) < max_order_and_kind)
+                    .is_some()
+                {
+                    shaders_end += 1;
+                }
+                self.shaders_start = shaders_end;
+                Some(PrimitiveBatch::Shaders(shaders_start..shaders_end))
+            }
             PrimitiveKind::Effect => {
                 let effects_start = self.effects_start;
                 let mut effects_end = effects_start + 1;
@@ -1032,6 +1084,8 @@ pub enum PrimitiveBatch {
     },
     Surfaces(Range<usize>),
     NativeViews(Range<usize>),
+    /// Quads filled by application shaders, in [`Scene::shaders`].
+    Shaders(Range<usize>),
     /// Effect layers to composite, in [`Scene::effects`].
     Effects(Range<usize>),
 }
@@ -1067,6 +1121,7 @@ impl PrimitiveBatch {
             }
             Self::Surfaces(range) => format!("surfaces ({})", range.len()),
             Self::NativeViews(range) => format!("native views ({})", range.len()),
+            Self::Shaders(range) => format!("shaders ({})", range.len()),
             Self::Effects(range) => format!("effect layers ({})", range.len()),
         }
     }

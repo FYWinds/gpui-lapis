@@ -2,7 +2,8 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use gpui::{
-    DevicePixels, GpuSpecs, PlatformAtlas, ProbeId, Scene, Size, WindowBackgroundAppearance,
+    CustomShader, DevicePixels, GpuSpecs, PlatformAtlas, ProbeId, Scene, Size,
+    WindowBackgroundAppearance,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -121,6 +122,15 @@ impl GraphicsRenderer {
             Self::D3D11(ref mut renderer) => renderer.take_backdrop_readings(),
             #[cfg(test)]
             Self::Unrendered => Vec::new(),
+        }
+    }
+
+    pub(crate) fn shader_compiler(&self) -> Option<fn(&CustomShader)> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(_) => Some(gpui_renderer_d3d11::compile_shader),
+            #[cfg(test)]
+            Self::Unrendered => None,
         }
     }
 

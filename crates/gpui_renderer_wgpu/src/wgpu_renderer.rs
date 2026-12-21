@@ -1611,8 +1611,9 @@ impl WgpuRendererCore {
                     PrimitiveBatch::Surfaces(_surfaces) => {}
                     // Native views are only composited by the Metal renderer.
                     PrimitiveBatch::NativeViews(_) => {}
-                    // Effect layers are only drawn by the D3D11 renderer.
-                    PrimitiveBatch::Effects(_) => {}
+                    // Effect layers and application shaders are only drawn by
+                    // the D3D11 renderer.
+                    PrimitiveBatch::Shaders(_) | PrimitiveBatch::Effects(_) => {}
                 }
             }
             if let Some(queries) = queries {

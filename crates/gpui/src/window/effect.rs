@@ -1,6 +1,6 @@
 use crate::{
-    App, Bounds, ContentMask, Effect, EntityId, PaintEffect, Pixels, Window,
-    effect::record_backdrop_luminance, point, px,
+    App, Bounds, ContentMask, Corners, CustomShader, Effect, EntityId, PaintEffect, PaintShader,
+    Pixels, ShaderUniforms, Window, effect::record_backdrop_luminance, point, px,
 };
 
 /// What a layer's subtree is clipped to grows to a multiple of this, so that
@@ -113,6 +113,48 @@ impl Window {
                 cx.notify(view);
             }
         }
+    }
+
+    /// Compiles `shader` in the background. A shader that isn't ready when it is
+    /// first drawn holds up that frame, so call this ahead, for example when the
+    /// window opens.
+    pub fn prepare_shader(&self, shader: &CustomShader, cx: &App) {
+        if let Some(compile) = self.platform_window.shader_compiler() {
+            let shader = shader.clone();
+            cx.background_executor()
+                .spawn(async move { compile(&shader) })
+                .detach();
+        }
+    }
+
+    /// Fills `bounds` with `shader`. With a non-zero `uniforms.time_rate` the
+    /// window keeps presenting frames until a frame without it is drawn.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_shader(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        shader: &CustomShader,
+        uniforms: ShaderUniforms,
+        cx: &App,
+    ) {
+        self.invalidator.debug_assert_paint();
+        let scale_factor = self.scale_factor();
+        self.next_frame.scene.insert_primitive(PaintShader {
+            order: 0,
+            bounds: bounds.scale(scale_factor),
+            content_mask: self.content_mask().scale(scale_factor),
+            corner_radii: corner_radii
+                .clamp_radii_for_quad_size(bounds.size)
+                .scale(scale_factor),
+            opacity: self.element_opacity(),
+            shader: shader.clone(),
+            params: uniforms.params,
+            time: uniforms.time,
+            time_rate: uniforms.time_rate,
+            painted_at: cx.background_executor().now() - cx.synced_animation_epoch,
+        });
     }
 }
 

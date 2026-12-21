@@ -2,10 +2,11 @@ use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, Backdrop, BackdropProbe, BgraImage, Bounds, Context, Corners, DevicePixels, Effect,
-    GlassShape, GlassShapes, HeadlessAppContext, IntoElement, ParentElement as _, PlatformAtlas,
-    PlatformHeadlessRenderer, Render, Scene, Size, Styled as _, Window, WindowHandle, blue, div,
-    hsla, point, px, red, size, with_effect,
+    AnyElement, Backdrop, BackdropProbe, BgraImage, Bounds, Context, Corners, CustomShader,
+    DevicePixels, Effect, GlassShape, GlassShapes, HeadlessAppContext, IntoElement,
+    ParentElement as _, PlatformAtlas, PlatformHeadlessRenderer, Render, Scene, ShaderUniforms,
+    Size, Styled as _, Window, WindowHandle, blue, canvas, div, hsla, point, px, red, size,
+    with_effect,
 };
 
 use super::{POOL_IDLE_LIFETIME, PROBE_READBACKS};
@@ -176,6 +177,24 @@ fn oversized_glass_shape_radius_makes_a_capsule() {
             ..Backdrop::default()
         });
         with_effect(div().size_full(), effect).into_any_element()
+    });
+}
+
+#[test]
+fn oversized_shader_radii_make_a_capsule() {
+    assert_capsule(|| {
+        let shader = CustomShader::new(
+            "float4 shade(ShaderInput input) { return float4(0.0, 0.0, 1.0, 1.0); }",
+        );
+        canvas(
+            |_, _, _| {},
+            move |bounds, _, window, cx| {
+                let radii = Corners::all(px(9999.));
+                window.paint_shader(bounds, radii, &shader, ShaderUniforms::default(), cx);
+            },
+        )
+        .size_full()
+        .into_any_element()
     });
 }
 

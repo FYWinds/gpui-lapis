@@ -21,12 +21,12 @@ mod visual_test;
 
 use crate::{
     Action, AnyWindowHandle, App, AsyncWindowContext, AtlasTextureId, AtlasTextureKind, AtlasTile,
-    BackgroundExecutor, Bounds, Corners, DEFAULT_WINDOW_SIZE, DevicePixels, DispatchEventResult,
-    Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun, ForegroundExecutor, GlyphId,
-    GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink, Pixels, PlatformGestures,
-    PlatformInput, Point, Priority, ProbeId, RenderGlyphParams, RenderImageParams, RenderSvgParams,
-    Scene, ShapedGlyph, ShapedRun, SharedString, Size, SystemWindowTab, Task, TileId, Window,
-    WindowControlArea, point, px, size,
+    BackgroundExecutor, Bounds, Corners, CustomShader, DEFAULT_WINDOW_SIZE, DevicePixels,
+    DispatchEventResult, Edges, ExternalDragPayload, Font, FontId, FontMetrics, FontRun,
+    ForegroundExecutor, GlyphId, GpuSpecs, Hsla, Image, Keymap, LineLayout, MissingGlyphSink,
+    Pixels, PlatformGestures, PlatformInput, Point, Priority, ProbeId, RenderGlyphParams,
+    RenderImageParams, RenderSvgParams, Scene, ShapedGlyph, ShapedRun, SharedString, Size,
+    SystemWindowTab, Task, TileId, Window, WindowControlArea, point, px, size,
 };
 #[cfg(test)]
 use anyhow::Context as _;
@@ -1437,6 +1437,11 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// must not wait for measurements that aren't finished.
     fn take_backdrop_readings(&self) -> Vec<(ProbeId, f32)> {
         Vec::new()
+    }
+    /// Compiles an application shader ahead of its first draw. Called on
+    /// background threads. `None` if the window can't draw such shaders.
+    fn shader_compiler(&self) -> Option<fn(&CustomShader)> {
+        None
     }
     fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;

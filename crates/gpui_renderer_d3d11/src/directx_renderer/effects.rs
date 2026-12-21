@@ -1,4 +1,4 @@
-//! Effect layers.
+//! Effect layers and application shaders.
 //!
 //! Before the window's pass, each effect layer's subtree is drawn into a pooled
 //! texture of its own, inner layers first, and blurred if the effect asks for
@@ -8,20 +8,25 @@
 //! pixels at that point.
 
 use std::{
-    collections::VecDeque,
+    collections::{HashMap, VecDeque},
     ops::Range,
     slice,
+    sync::{Arc, LazyLock, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    BlendMode, Bounds, EffectContent, EffectLayer, MAX_GLASS_SHAPES, PaintBackdrop, ProbeId, Rgba,
-    ScaledPixels, Scene, quad_depth_scale,
+    BlendMode, Bounds, CustomShader, EffectContent, EffectLayer, MAX_GLASS_SHAPES, PaintBackdrop,
+    PaintShader, ProbeId, Rgba, ScaledPixels, Scene, quad_depth_scale,
 };
 use windows::{
     Win32::Graphics::{
-        Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP},
+        Direct3D::{
+            D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile},
+            ID3DBlob,
+        },
         Direct3D11::{
             D3D11_BIND_DEPTH_STENCIL, D3D11_BIND_RENDER_TARGET, D3D11_BIND_SHADER_RESOURCE,
             D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
@@ -38,11 +43,11 @@ use windows::{
             DXGI_ERROR_WAS_STILL_DRAWING, IDXGIDevice3,
         },
     },
-    core::Interface,
+    core::{Interface, PCSTR},
 };
 
 use super::{
-    D3D11Renderer, PassTarget, RENDER_TARGET_FORMAT, create_constant_buffer,
+    D3D11Renderer, PassTarget, RENDER_TARGET_FORMAT, create_blend_state, create_constant_buffer,
     create_depth_stencil_state, create_fragment_shader, create_vertex_shader,
     shader_resources::{ShaderModule, ShaderStage, shader_bytes},
     update_buffer,
@@ -148,9 +153,15 @@ pub(super) struct EffectRenderer {
     blur_fragment: ID3D11PixelShader,
     composite_params: Option<ID3D11Buffer>,
     blur_params: Option<ID3D11Buffer>,
+    shader_params: Option<ID3D11Buffer>,
     premultiplied_blend: ID3D11BlendState,
+    straight_blend: ID3D11BlendState,
     replace_blend: ID3D11BlendState,
     depth_test: ID3D11DepthStencilState,
+    /// Created when a frame first has an application shader; `None` if that failed.
+    shader_vertex: Option<Option<ID3D11VertexShader>>,
+    /// By shader id; `None` for sources that don't compile.
+    shader_fragments: HashMap<u64, Option<ID3D11PixelShader>>,
     pool: TexturePool,
     /// The textures of each effect content of the frame.
     layers: Vec<Option<PreparedLayer>>,
@@ -315,13 +326,43 @@ impl EffectRenderer {
             )?,
             composite_params: create_constant_buffer::<CompositeParams>(device)?,
             blur_params: create_constant_buffer::<BlurParams>(device)?,
+            shader_params: create_constant_buffer::<ShaderParams>(device)?,
             premultiplied_blend: premultiplied_blend_state(device, true)?,
+            straight_blend: create_blend_state(device)?,
             replace_blend: premultiplied_blend_state(device, false)?,
             depth_test: create_depth_stencil_state(device, D3D11_DEPTH_WRITE_MASK_ZERO)?,
+            shader_vertex: None,
+            shader_fragments: HashMap::default(),
             pool: TexturePool::default(),
             layers: Vec::new(),
             probes: Probes::default(),
         })
+    }
+
+    fn shader_vertex(&mut self, device: &ID3D11Device) -> Option<ID3D11VertexShader> {
+        self.shader_vertex
+            .get_or_insert_with(|| {
+                create_vertex_shader(device, SHADER_VERTEX_BYTES.as_ref()?)
+                    .inspect_err(|error| log::error!("creating the shader vertex stage: {error:#}"))
+                    .ok()
+            })
+            .clone()
+    }
+
+    fn shader_fragment(
+        &mut self,
+        device: &ID3D11Device,
+        shader: &CustomShader,
+    ) -> Option<ID3D11PixelShader> {
+        self.shader_fragments
+            .entry(shader.id())
+            .or_insert_with(|| {
+                let bytes = shader_fragment_bytes(shader);
+                create_fragment_shader(device, bytes.get()?.as_ref()?)
+                    .inspect_err(|error| log::error!("creating an application shader: {error:#}"))
+                    .ok()
+            })
+            .clone()
     }
 }
 
@@ -337,6 +378,7 @@ impl D3D11Renderer {
         let buffers = [
             self.effects.composite_params.clone(),
             self.effects.blur_params.clone(),
+            self.effects.shader_params.clone(),
         ];
         unsafe {
             devices
@@ -495,6 +537,51 @@ impl D3D11Renderer {
                 let range = opaque.next_range(scene.quads.len());
                 self.draw_opaque_quads(range)?;
                 self.restore_pass(target)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Fills each quad of `shaders` with its application shader.
+    pub(super) fn draw_shaders(&mut self, shaders: &[PaintShader]) -> Result<()> {
+        let devices = self.devices.as_ref().context("devices missing")?;
+        let (device, context) = (&devices.device, &devices.device_context);
+        let Some(vertex) = self.effects.shader_vertex(device) else {
+            return Ok(());
+        };
+        for shader in shaders {
+            let Some(fragment) = self.effects.shader_fragment(device, &shader.shader) else {
+                continue;
+            };
+            let params = ShaderParams {
+                bounds: rect(shader.bounds),
+                content_mask: rect(shader.content_mask.bounds),
+                corner_radii: [
+                    shader.corner_radii.top_left.0,
+                    shader.corner_radii.top_right.0,
+                    shader.corner_radii.bottom_right.0,
+                    shader.corner_radii.bottom_left.0,
+                ],
+                time: shader.time,
+                opacity: shader.opacity,
+                pad: [0.0; 2],
+                params: shader.params,
+            };
+            update_buffer(
+                context,
+                self.effects
+                    .shader_params
+                    .as_ref()
+                    .context("shader params missing")?,
+                slice::from_ref(&params),
+            )?;
+            unsafe {
+                context.IASetPrimitiveTopology(D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP);
+                context.VSSetShader(&vertex, None);
+                context.PSSetShader(&fragment, None);
+                context.OMSetBlendState(&self.effects.straight_blend, None, 0xFFFFFFFF);
+                context.OMSetDepthStencilState(&self.effects.depth_test, 0);
+                context.Draw(4, 0);
             }
         }
         Ok(())
@@ -1333,6 +1420,19 @@ impl BlurParams {
     }
 }
 
+/// Mirrors `ShaderParams` in [`SHADER_PRELUDE`].
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct ShaderParams {
+    bounds: [f32; 4],
+    content_mask: [f32; 4],
+    corner_radii: [f32; 4],
+    time: f32,
+    opacity: f32,
+    pad: [f32; 2],
+    params: [[f32; 4]; gpui::SHADER_PARAMS],
+}
+
 fn rect(bounds: Bounds<ScaledPixels>) -> [f32; 4] {
     [
         bounds.origin.x.0,
@@ -1362,6 +1462,160 @@ fn premultiplied_blend_state(device: &ID3D11Device, blend: bool) -> Result<ID3D1
     unsafe { device.CreateBlendState(&desc, Some(&mut state))? };
     state.context("creating a blend state")
 }
+
+/// Compiles `shader` unless that was done before. Any thread may call this;
+/// renderers drawing the shader meanwhile wait for the result.
+pub fn compile_shader(shader: &CustomShader) {
+    LazyLock::force(&SHADER_VERTEX_BYTES);
+    shader_fragment_bytes(shader);
+}
+
+/// The vertex stage of application shaders, or `None` if it doesn't compile.
+static SHADER_VERTEX_BYTES: LazyLock<Option<Vec<u8>>> = LazyLock::new(|| {
+    compile(
+        &format!("{SHADER_PRELUDE}{SHADER_VERTEX}"),
+        "shader_vertex",
+        "vs_4_1",
+    )
+    .inspect_err(|error| log::error!("compiling the shader vertex stage: {error:#}"))
+    .ok()
+});
+
+/// `None` for a source that doesn't compile; unset until it was tried.
+type ShaderBytes = Arc<OnceLock<Option<Vec<u8>>>>;
+
+/// The compiled `shader`. Compiled code doesn't depend on the device, so the
+/// windows of the process share it and it survives the device.
+fn shader_fragment_bytes(shader: &CustomShader) -> ShaderBytes {
+    static BYTES: LazyLock<Mutex<HashMap<u64, ShaderBytes>>> = LazyLock::new(Default::default);
+    let bytes = BYTES
+        .lock()
+        .expect("shader cache poisoned")
+        .entry(shader.id())
+        .or_default()
+        .clone();
+    bytes.get_or_init(|| {
+        let started = Instant::now();
+        let source = format!("{SHADER_PRELUDE}{}\n{SHADER_FRAGMENT}", shader.source());
+        compile(&source, "shader_fragment", "ps_4_1")
+            .inspect(|_| log::debug!("compiled an application shader in {:?}", started.elapsed()))
+            .inspect_err(|error| log::error!("compiling an application shader: {error:#}"))
+            .ok()
+    });
+    bytes
+}
+
+fn compile(source: &str, entry_point: &str, target: &str) -> Result<Vec<u8>> {
+    let entry_point = format!("{entry_point}\0");
+    let target = format!("{target}\0");
+    let mut code: Option<ID3DBlob> = None;
+    let mut errors: Option<ID3DBlob> = None;
+    let result = unsafe {
+        D3DCompile(
+            source.as_ptr().cast(),
+            source.len(),
+            PCSTR::null(),
+            None,
+            None,
+            PCSTR(entry_point.as_ptr()),
+            PCSTR(target.as_ptr()),
+            D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            0,
+            &mut code,
+            Some(&mut errors),
+        )
+    };
+    let blob_bytes = |blob: &ID3DBlob| unsafe {
+        slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize()).to_vec()
+    };
+    if let Err(error) = result {
+        let message = errors
+            .as_ref()
+            .map(|errors| String::from_utf8_lossy(&blob_bytes(errors)).into_owned())
+            .unwrap_or_default();
+        anyhow::bail!("{error}: {message}");
+    }
+    Ok(blob_bytes(&code.context("D3DCompile returned no code")?))
+}
+
+/// Declarations an application shader is compiled with.
+const SHADER_PRELUDE: &str = r#"
+cbuffer GlobalParams: register(b0) {
+    float4 gamma_ratios;
+    float2 global_viewport_size;
+    float grayscale_enhanced_contrast;
+    float subpixel_enhanced_contrast;
+    uint is_bgr;
+    float depth_scale;
+    float2 global_origin;
+};
+
+cbuffer ShaderParams: register(b4) {
+    float4 shader_bounds;
+    float4 shader_content_mask;
+    float4 shader_corner_radii;
+    float shader_time;
+    float shader_opacity;
+    float2 shader_pad;
+    float4 params[16];
+};
+
+struct ShaderInput {
+    // Device pixels from the quad's top left corner.
+    float2 position;
+    // The quad's size in device pixels.
+    float2 size;
+    // position / size.
+    float2 uv;
+    float time;
+};
+
+struct ShaderVertexOutput {
+    float4 position: SV_Position;
+    float2 local: TEXCOORD0;
+    float4 clip_distance: SV_ClipDistance;
+};
+"#;
+
+const SHADER_VERTEX: &str = r#"
+ShaderVertexOutput shader_vertex(uint vertex_id: SV_VertexID) {
+    float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
+    float2 local = unit_vertex * shader_bounds.zw;
+    float2 window = shader_bounds.xy + local;
+    float2 device = (window - global_origin) / global_viewport_size * float2(2.0, -2.0) + float2(-1.0, 1.0);
+    float2 mask_min = window - shader_content_mask.xy;
+    float2 mask_max = shader_content_mask.xy + shader_content_mask.zw - window;
+    ShaderVertexOutput output;
+    output.position = float4(device, 0.0, 1.0);
+    output.local = local;
+    output.clip_distance = float4(mask_min.x, mask_max.x, mask_min.y, mask_max.y);
+    return output;
+}
+"#;
+
+const SHADER_FRAGMENT: &str = r#"
+float shader_coverage(float2 local) {
+    float2 half_size = shader_bounds.zw * 0.5;
+    float2 center_to_point = local - half_size;
+    float radius = center_to_point.x < 0.0
+        ? (center_to_point.y < 0.0 ? shader_corner_radii.x : shader_corner_radii.w)
+        : (center_to_point.y < 0.0 ? shader_corner_radii.y : shader_corner_radii.z);
+    float2 corner_to_point = abs(center_to_point) - half_size + radius;
+    float distance = length(max(corner_to_point, 0.0)) + min(max(corner_to_point.x, corner_to_point.y), 0.0) - radius;
+    return saturate(0.5 - distance);
+}
+
+float4 shader_fragment(ShaderVertexOutput input): SV_Target {
+    ShaderInput shader_input;
+    shader_input.position = input.local;
+    shader_input.size = shader_bounds.zw;
+    shader_input.uv = input.local / shader_bounds.zw;
+    shader_input.time = shader_time;
+    float4 color = shade(shader_input);
+    color.a *= shader_opacity * shader_coverage(input.local);
+    return color;
+}
+"#;
 
 #[cfg(test)]
 mod tests;

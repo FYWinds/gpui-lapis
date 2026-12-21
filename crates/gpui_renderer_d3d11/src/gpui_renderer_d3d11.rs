@@ -16,7 +16,7 @@ use anyhow::{Context, Result};
 use windows::Win32::Foundation::HWND;
 
 use directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
-pub use directx_renderer::D3D11Renderer;
+pub use directx_renderer::{D3D11Renderer, compile_shader};
 #[cfg(any(test, feature = "headless-renderer"))]
 pub use headless::D3D11HeadlessRenderer;
 

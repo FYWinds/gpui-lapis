@@ -1296,6 +1296,10 @@ impl PlatformWindow for WindowsWindow {
         self.state.renderer.borrow_mut().take_backdrop_readings()
     }
 
+    fn shader_compiler(&self) -> Option<fn(&CustomShader)> {
+        self.state.renderer.borrow().shader_compiler()
+    }
+
     #[cfg(feature = "test-support")]
     fn render_to_image(&self, scene: &Scene) -> anyhow::Result<gpui::BgraImage> {
         self.state
