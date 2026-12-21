@@ -1460,6 +1460,8 @@ Texture2D<float4> t_layer: register(t4);
 Texture2D<float4> t_layer_blurred: register(t5);
 Texture2D<float4> t_layer_glow: register(t6);
 Texture2D<float4> t_backdrop: register(t7);
+// The backdrop less blurred, for the glass's edge.
+Texture2D<float4> t_backdrop_edge: register(t8);
 
 static const uint COMPOSITE_OVER = 0u;
 static const uint COMPOSITE_BACKDROP = 1u;
@@ -1469,6 +1471,9 @@ static const uint COMPOSITE_BLEND = 2u;
 static const uint SMOOTH_LAYER = 1u;
 static const uint SMOOTH_GLOW = 2u;
 static const uint SMOOTH_BACKDROP = 4u;
+static const uint SMOOTH_EDGE = 8u;
+
+static const uint MAX_GLASS_SHAPES = 8u;
 
 cbuffer CompositeParams: register(b2) {
     // The quad to draw, in the layer's coordinates.
@@ -1507,10 +1512,44 @@ cbuffer CompositeParams: register(b2) {
     // What black and white behind become.
     float2 composite_tone;
     float4 composite_tint;
+    // The same for the edge's texture, which starts where the backdrop's
+    // does; a zero scale when there is none.
+    float2 composite_edge_scale;
+    float2 composite_edge_max;
+    float composite_refraction_thickness;
+    float composite_refraction_distance;
+    // The reciprocal of the refractive index.
+    float composite_refraction_index;
+    float composite_dispersion;
+    float composite_fresnel_falloff;
+    float composite_fresnel_hardness;
+    float composite_fresnel_factor;
     float composite_noise;
+    float composite_glare_angle;
+    float composite_glare_factor;
+    float composite_glare_falloff;
+    float composite_glare_hardness;
+    float composite_glare_convergence;
+    float composite_glare_opposite;
+    float composite_bleed_distance;
+    float composite_bleed_width;
+    float composite_bleed_strength;
     // Which textures were blurred at a lower resolution: see SMOOTH_*.
     uint composite_smooth;
-    float2 composite_pad;
+    uint composite_shape_count;
+    float composite_shape_smoothness;
+    float2 composite_shadow_offset;
+    float composite_shadow_expand;
+    float composite_shadow_opacity;
+    float2 composite_touch_position;
+    float composite_touch_radius;
+    float composite_touch_strength;
+    // How far in from the edge anything needs the edge's normal.
+    float composite_edge_reach;
+    float3 composite_pad;
+    // Each piece's origin and size, in the layer's coordinates.
+    float4 composite_shapes[MAX_GLASS_SHAPES];
+    float4 composite_shape_radii[MAX_GLASS_SHAPES / 4u];
 };
 
 struct CompositeFragmentInput {
@@ -1552,6 +1591,36 @@ float composite_coverage(float2 local) {
         return 1.0;
     }
     return saturate(0.5 - composite_clip_distance(local));
+}
+
+// The polynomial smooth minimum: within `k` of each other two distances
+// blend into one surface.
+// Adapted from https://github.com/iyinchao/liquid-glass-studio/blob/7635cc9ea0eb6507d68e6e7e2129d124a91d40f8/src/shaders/lib/sdf.glsl
+// Copyright (c) 2024 Charles Yin.
+// Licensed under the MIT license, see LICENSE-MIT-liquid-glass-studio.
+float smooth_min(float a, float b, float k) {
+    if (k <= 0.0) {
+        return min(a, b);
+    }
+    float h = saturate(0.5 + 0.5 * (b - a) / k);
+    return lerp(b, a, h) - k * h * (1.0 - h);
+}
+
+// The signed distance to the glass's edge: the clip, or the pieces joined.
+float glass_distance(float2 local) {
+    if (composite_shape_count == 0u) {
+        return composite_clip_distance(local);
+    }
+    float distance = 1e9;
+    for (uint i = 0u; i < composite_shape_count; i++) {
+        float4 shape = composite_shapes[i];
+        float radius = composite_shape_radii[i >> 2u][i & 3u];
+        float2 half_size = 0.5 * shape.zw;
+        float2 q = abs(local - shape.xy - half_size) - half_size + radius;
+        float piece = min(max(q.x, q.y), 0.0) + length(max(q, 0.0)) - radius;
+        distance = smooth_min(distance, piece, composite_shape_smoothness);
+    }
+    return distance;
 }
 
 float composite_mask(float2 local) {
@@ -1604,25 +1673,183 @@ float4 composite_backdrop_sample(float2 window) {
     return t_backdrop.SampleLevel(s_sprite, min(uv, composite_backdrop_max), 0.0);
 }
 
+float4 composite_edge_sample(float2 window) {
+    float2 uv = (window - composite_backdrop_origin) * composite_edge_scale;
+    if ((composite_smooth & SMOOTH_EDGE) != 0u) {
+        return sample_smooth(t_backdrop_edge, uv, composite_edge_max);
+    }
+    return t_backdrop_edge.SampleLevel(s_sprite, min(uv, composite_edge_max), 0.0);
+}
+
+// The backdrop at `window`: from the edge's texture at `blurred` 0 to the
+// blurred one at 1.
+float4 glass_sample(float2 window, float blurred) {
+    if (blurred >= 1.0) {
+        return composite_backdrop_sample(window);
+    }
+    float4 edge = composite_edge_sample(window);
+    return blurred <= 0.0 ? edge : lerp(edge, composite_backdrop_sample(window), blurred);
+}
+
 float3 unpremultiply(float4 color) {
     return color.rgb / max(color.a, 1e-5);
 }
 
-// What is behind, already blurred, as frosted glass.
+// CIE L*a*b* (D65) to and from sRGB: the edge is lit in it, as
+// liquid-glass-studio does in LCh.
+static const float3 D65_WHITE = float3(0.95047, 1.0, 1.08883);
+
+float3 lab_f(float3 t) {
+    return t > 0.008856452 ? pow(max(t, 0.0), 1.0 / 3.0) : t * 7.787037 + 0.137931;
+}
+
+float3 lab_f_inverse(float3 t) {
+    return t > 0.2068966 ? t * t * t : (t - 0.137931) * 0.1284185;
+}
+
+float3 srgb_to_lab(float3 color) {
+    float3 xyz = mul(float3x3(
+        0.4124, 0.3576, 0.1805,
+        0.2126, 0.7152, 0.0722,
+        0.0193, 0.1192, 0.9505), srgb_to_linear(color));
+    float3 f = lab_f(xyz / D65_WHITE);
+    return float3(116.0 * f.y - 16.0, 500.0 * (f.x - f.y), 200.0 * (f.y - f.z));
+}
+
+float3 lab_to_srgb(float3 lab) {
+    float y = (lab.x + 16.0) / 116.0;
+    float3 xyz = D65_WHITE * lab_f_inverse(float3(y + lab.y / 500.0, y, y - lab.z / 200.0));
+    float3 rgb = mul(float3x3(
+        3.2406, -1.5372, -0.4986,
+        -0.9689, 1.8758, 0.0415,
+        0.0557, -0.2040, 1.0570), xyz);
+    return linear_to_srgb(max(rgb, 0.0));
+}
+
+// `color` with its lightness raised by `lightness` (up to `ceiling`) and its
+// chroma by `chroma`, keeping its hue.
+float3 brighten_lch(float3 color, float lightness, float ceiling, float chroma) {
+    float3 lab = srgb_to_lab(color);
+    float c = length(lab.yz);
+    lab.yz *= (c + chroma) / max(c, 1e-3) * step(1e-3, c);
+    lab.x = clamp(lab.x + lightness, 0.0, ceiling);
+    return lab_to_srgb(lab);
+}
+
+// How strongly the edge light of liquid-glass-studio reaches `inside`
+// pixels in.
+float edge_light(float inside, float falloff, float hardness) {
+    return saturate(pow(max(1.0 - inside * falloff + hardness, 0.0), 5.0));
+}
+
+// The glass inside its edge and its shadow outside.
+// Refraction, dispersion, the edge that is blurred less, Fresnel and glare with
+// `edge_light` and `brighten_lch`, and the shadow are adapted from
+// https://github.com/iyinchao/liquid-glass-studio/blob/7635cc9ea0eb6507d68e6e7e2129d124a91d40f8/src/shaders/fragment-main.glsl
+// and fragment-bg.glsl next to it. The color conversions are written from the
+// CIE formulas.
+// Copyright (c) 2024 Charles Yin.
+// Licensed under the MIT license, see LICENSE-MIT-liquid-glass-studio.
 float4 composite_material(float2 local, float2 window) {
-    float4 backdrop = composite_backdrop_sample(window);
+    float distance = glass_distance(local);
+    float coverage = saturate(0.5 - distance);
+
+    float4 shadow = 0.0;
+    if (composite_shadow_opacity > 0.0) {
+        float shadow_distance = max(glass_distance(local - composite_shadow_offset), 0.0);
+        shadow.a = composite_shadow_opacity * exp(-shadow_distance / max(composite_shadow_expand, 1e-3));
+    }
+    if (coverage <= 0.0) {
+        return shadow;
+    }
+
+    float inside = max(-distance, 0.0);
+    float2 normal = 0.0;
+    // Under 1 where pieces join: the edge light fades there.
+    float steepness = 0.0;
+    if (inside < composite_edge_reach) {
+        float2 gradient = float2(
+            glass_distance(local + float2(0.5, 0.0)) - glass_distance(local - float2(0.5, 0.0)),
+            glass_distance(local + float2(0.0, 0.5)) - glass_distance(local - float2(0.0, 0.5)));
+        steepness = min(length(gradient), 1.0);
+        normal = float2(dot(composite_matrix.xy, gradient), dot(composite_matrix.zw, gradient));
+        normal /= max(length(normal), 1e-5);
+    }
+
+    float2 offset = 0.0;
+    float blurred = 1.0;
+    float thickness = composite_refraction_thickness;
+    if (thickness > 0.0 && inside < thickness) {
+        float ratio = 1.0 - inside / thickness;
+        float incidence = asin(ratio * ratio);
+        float refracted = asin(sin(incidence) * composite_refraction_index);
+        offset = -normal * tan(incidence - refracted) * composite_refraction_distance;
+        if (composite_edge_scale.x > 0.0) {
+            blurred = inside / thickness;
+        }
+    }
+    float4 backdrop = glass_sample(window + offset, blurred);
+    if (composite_dispersion > 0.0 && any(offset != 0.0)) {
+        backdrop.r = glass_sample(window + offset * (1.0 + composite_dispersion), blurred).r;
+        backdrop.b = glass_sample(window + offset * (1.0 - composite_dispersion), blurred).b;
+    }
+
     float3 behind = unpremultiply(backdrop);
     float luma = dot(behind, GRAYSCALE_FACTORS);
     float3 color = saturate(lerp(luma.xxx, behind, composite_saturation));
     color = lerp(composite_tone.xxx, composite_tone.yyy, color);
     color = lerp(color, composite_tint.rgb, composite_tint.a);
 
+    if (composite_bleed_strength > 0.0 && inside < composite_bleed_width) {
+        // What lies just outside, saturated, shows through near the edge.
+        float3 outside = unpremultiply(composite_backdrop_sample(
+            window + normal * (inside + composite_bleed_distance)));
+        float outside_luma = dot(outside, GRAYSCALE_FACTORS);
+        outside = saturate(lerp(outside_luma.xxx, outside, 1.6));
+        float fade = 1.0 - inside / composite_bleed_width;
+        float weight = composite_bleed_strength * fade * fade * steepness;
+        color = lerp(color, outside, saturate(weight));
+    }
+
+    if (composite_fresnel_factor > 0.0) {
+        float fresnel = edge_light(inside, composite_fresnel_falloff, composite_fresnel_hardness)
+            * composite_fresnel_factor;
+        if (fresnel > 0.0) {
+            float3 tint = lerp(1.0, composite_tint.rgb, composite_tint.a * 0.5);
+            float3 lit = brighten_lch(tint, 20.0 * fresnel, 100.0, 0.0);
+            color = lerp(color, lit, saturate(fresnel * 0.7 * steepness));
+        }
+    }
+
+    if (composite_glare_factor > 0.0) {
+        float reach = edge_light(inside, composite_glare_falloff, composite_glare_hardness);
+        if (reach > 0.0) {
+            // The studio measures the normal's angle with y up.
+            float angle = atan2(-normal.y, normal.x);
+            angle += angle < 0.0 ? 2.0 * M_PI_F : 0.0;
+            angle = (angle - 0.25 * M_PI_F + composite_glare_angle) * 2.0;
+            bool far_side = (angle > 1.5 * M_PI_F && angle < 3.5 * M_PI_F) || angle < -0.5 * M_PI_F;
+            float facing = (0.5 + 0.5 * sin(angle)) * 1.2
+                * (far_side ? composite_glare_opposite : 1.0) * composite_glare_factor;
+            facing = saturate(pow(max(facing, 0.0), 0.1 + composite_glare_convergence * 2.0));
+            float glare = facing * reach;
+            float3 base = lerp(behind, composite_tint.rgb, composite_tint.a * 0.5);
+            float3 lit = brighten_lch(saturate(base), 150.0 * glare, 120.0, 30.0 * glare);
+            color = lerp(color, saturate(lit), saturate(glare * steepness));
+        }
+    }
+
+    if (composite_touch_strength > 0.0) {
+        float2 delta = (window - composite_touch_position) / max(composite_touch_radius, 1e-3);
+        color = lerp(color, 1.0, composite_touch_strength * exp(-dot(delta, delta)));
+    }
+
     float4 material = float4(color * backdrop.a, backdrop.a);
     if (composite_noise > 0.0) {
         float noise = frac(52.9829189 * frac(dot(window, float2(0.06711056, 0.00583715))));
         material.rgb += (noise * 2.0 - 1.0) * composite_noise * material.a;
     }
-    return saturate(material) * composite_coverage(local);
+    return saturate(material) * coverage + shadow * (1.0 - coverage);
 }
 
 float3 blend_colors(float3 below, float3 above) {

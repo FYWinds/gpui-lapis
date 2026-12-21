@@ -2,9 +2,10 @@ use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 
 use anyhow::Result;
 use gpui::{
-    AnyElement, Backdrop, BgraImage, Context, Corners, DevicePixels, Effect, HeadlessAppContext,
-    IntoElement, ParentElement as _, PlatformAtlas, PlatformHeadlessRenderer, Render, Scene, Size,
-    Styled as _, Window, WindowHandle, blue, div, px, red, size, with_effect,
+    AnyElement, Backdrop, BgraImage, Bounds, Context, Corners, DevicePixels, Effect, GlassShape,
+    GlassShapes, HeadlessAppContext, IntoElement, ParentElement as _, PlatformAtlas,
+    PlatformHeadlessRenderer, Render, Scene, Size, Styled as _, Window, WindowHandle, blue, div,
+    point, px, red, size, with_effect,
 };
 
 use super::POOL_IDLE_LIFETIME;
@@ -156,6 +157,22 @@ fn oversized_backdrop_radii_make_a_capsule() {
         let effect = Effect::new().backdrop(Backdrop {
             tint: blue(),
             corner_radii: Corners::all(px(9999.)),
+            ..Backdrop::default()
+        });
+        with_effect(div().size_full(), effect).into_any_element()
+    });
+}
+
+#[test]
+fn oversized_glass_shape_radius_makes_a_capsule() {
+    assert_capsule(|| {
+        let shape = GlassShape {
+            bounds: Bounds::new(point(px(0.), px(0.)), size(px(80.), px(40.))),
+            corner_radius: px(9999.),
+        };
+        let effect = Effect::new().backdrop(Backdrop {
+            tint: blue(),
+            shapes: Some(GlassShapes::new(px(0.), &[shape])),
             ..Backdrop::default()
         });
         with_effect(div().size_full(), effect).into_any_element()

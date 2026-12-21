@@ -182,17 +182,60 @@ impl Effect {
                 blur: glow.blur.scale(scale_factor),
                 offset: glow.offset.scale(scale_factor),
             }),
-            backdrop: self.backdrop.map(|backdrop| PaintBackdrop {
-                blur: backdrop.blur.scale(scale_factor),
-                saturation: backdrop.saturation,
-                black: backdrop.black,
-                white: backdrop.white,
-                tint: backdrop.tint,
-                corner_radii: backdrop
-                    .corner_radii
-                    .clamp_radii_for_quad_size(bounds.size)
-                    .scale(scale_factor),
-                noise: backdrop.noise,
+            backdrop: self.backdrop.map(|backdrop| {
+                // liquid-glass-studio's falloff, in its CSS pixels, per device pixel.
+                let falloff =
+                    |range: Pixels| (500.0 / range.0.max(1e-3)).powi(2) / 1500.0 / scale_factor;
+                PaintBackdrop {
+                    blur: backdrop.blur.scale(scale_factor),
+                    edge_blur: backdrop.edge_blur.map(|blur| blur.scale(scale_factor)),
+                    saturation: backdrop.saturation,
+                    black: backdrop.black,
+                    white: backdrop.white,
+                    tint: backdrop.tint,
+                    corner_radii: backdrop
+                        .corner_radii
+                        .clamp_radii_for_quad_size(bounds.size)
+                        .scale(scale_factor),
+                    shapes: backdrop
+                        .shapes
+                        .map(|shapes| shapes.to_paint(bounds.origin, scale_factor)),
+                    refraction: backdrop.refraction.map(|refraction| PaintRefraction {
+                        thickness: refraction.thickness.scale(scale_factor),
+                        distance: refraction.distance.scale(scale_factor),
+                        index: refraction.index,
+                        dispersion: refraction.dispersion,
+                    }),
+                    fresnel: backdrop.fresnel.map(|fresnel| PaintFresnel {
+                        falloff: falloff(fresnel.range),
+                        hardness: fresnel.hardness,
+                        factor: fresnel.factor,
+                    }),
+                    glare: backdrop.glare.map(|glare| PaintGlare {
+                        angle: glare.angle,
+                        factor: glare.factor,
+                        falloff: falloff(glare.range),
+                        hardness: glare.hardness,
+                        convergence: glare.convergence,
+                        opposite: glare.opposite,
+                    }),
+                    bleed: backdrop.bleed.map(|bleed| PaintBleed {
+                        distance: bleed.distance.scale(scale_factor),
+                        width: bleed.width.scale(scale_factor),
+                        strength: bleed.strength,
+                    }),
+                    shadow: backdrop.shadow.map(|shadow| PaintBackdropShadow {
+                        offset: shadow.offset.scale(scale_factor),
+                        expand: shadow.expand.scale(scale_factor),
+                        opacity: shadow.opacity,
+                    }),
+                    touch: backdrop.touch.map(|touch| PaintTouch {
+                        position: touch.position.scale(scale_factor),
+                        radius: touch.radius.scale(scale_factor),
+                        strength: touch.strength,
+                    }),
+                    noise: backdrop.noise,
+                }
             }),
             blend: self.blend,
         }
@@ -289,12 +332,22 @@ pub struct Glow {
     pub offset: Point<Pixels>,
 }
 
-/// Frosted glass made of what is behind the bounds, drawn under the subtree.
-/// Steps run in this order: blur, saturation, `black..white`, tint, noise.
+/// A glass material made of what is behind the bounds, drawn under the
+/// subtree. Refraction, Fresnel, glare, the shadow and the joining of shapes
+/// follow liquid-glass-studio by Charles Yin (MIT,
+/// github.com/iyinchao/liquid-glass-studio): what is behind
+/// is read from further inside near the edge, as through a rounded glass bevel;
+/// the edge brightens toward white (Fresnel) and catches light from two
+/// opposite directions (glare). Steps run in this order: refraction, blur
+/// (sharper near the edge with `edge_blur`), saturation, `black..white`,
+/// tint, color bleeding in from outside, Fresnel, glare, touch light, noise.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Backdrop {
     /// Standard deviation of the blur.
     pub blur: Pixels,
+    /// The blur at the edge: it grows from this to `blur` across the
+    /// refraction's thickness. `None` blurs the edge as the middle.
+    pub edge_blur: Option<Pixels>,
     /// Like CSS `saturate()`: 1 keeps the colors.
     pub saturation: f32,
     /// What black behind becomes: each channel is mapped from 0..1 to
@@ -303,10 +356,25 @@ pub struct Backdrop {
     pub black: f32,
     /// What white behind becomes.
     pub white: f32,
-    /// Mixed into the material by its alpha.
+    /// Mixed into the material by its alpha, under the edge lighting. A
+    /// translucent quad in the subtree would cover the lighting instead.
     pub tint: Hsla,
-    /// Corners of the material, which fills the bounds.
+    /// Corners of the material, which fills the bounds; ignored with `shapes`.
     pub corner_radii: Corners<Pixels>,
+    /// Several pieces drawn as one, flowing together where they are close.
+    pub shapes: Option<GlassShapes>,
+    /// Bending near the edge.
+    pub refraction: Option<Refraction>,
+    /// The edge brightening toward white.
+    pub fresnel: Option<Fresnel>,
+    /// Light caught by the edge from two opposite directions.
+    pub glare: Option<Glare>,
+    /// Colors just outside the edge spilling onto it.
+    pub bleed: Option<Bleed>,
+    /// A shadow around the material.
+    pub shadow: Option<BackdropShadow>,
+    /// Light spreading from a point, as when the glass is pressed.
+    pub touch: Option<Touch>,
     /// Amplitude of a fixed per-pixel noise, in color units: 0.004 is one
     /// step of an 8-bit channel.
     pub noise: f32,
@@ -316,12 +384,173 @@ impl Default for Backdrop {
     fn default() -> Self {
         Self {
             blur: Pixels::ZERO,
+            edge_blur: None,
             saturation: 1.0,
             black: 0.0,
             white: 1.0,
             tint: Hsla::transparent_black(),
             corner_radii: Corners::default(),
+            shapes: None,
+            refraction: None,
+            fresnel: None,
+            glare: None,
+            bleed: None,
+            shadow: None,
+            touch: None,
             noise: 0.0,
+        }
+    }
+}
+
+/// Refraction through a glass bevel `thickness` wide: at a pixel `x` in from
+/// the edge, the angle of incidence is `asin((1 - x / thickness)²)` and Snell's
+/// law with `index` gives the bend; what is behind is read `distance` times its
+/// tangent further inside. liquid-glass-studio uses 20, about 70 and 1.4.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Refraction {
+    /// Width of the bevel.
+    pub thickness: Pixels,
+    /// Scales the displacement; at the very edge it is about this far.
+    pub distance: Pixels,
+    /// Refractive index.
+    pub index: f32,
+    /// Spreads red and blue apart: their displacements are `1 + dispersion`
+    /// and `1 - dispersion` times green's.
+    pub dispersion: f32,
+}
+
+/// The edge brightening toward white: `(1 - x * (500 / range)² / 1500 +
+/// hardness)⁵` at `x` pixels in, times `factor`, as in liquid-glass-studio
+/// (range 30, hardness 0.2, factor 0.2).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fresnel {
+    #[expect(missing_docs)]
+    pub range: Pixels,
+    #[expect(missing_docs)]
+    pub hardness: f32,
+    #[expect(missing_docs)]
+    pub factor: f32,
+}
+
+/// Light caught along the edge, strongest where the edge faces `angle` (0 is
+/// up) and, by `opposite`, the other way. `range` and `hardness` set how far in
+/// it reaches as for [`Fresnel`]; `convergence` narrows it around the two
+/// directions. It brightens and saturates what is behind rather than painting
+/// white. liquid-glass-studio: factor 0.9, range 30, hardness 0.2, convergence
+/// 0.5, opposite 0.8.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Glare {
+    #[expect(missing_docs)]
+    pub angle: Radians,
+    #[expect(missing_docs)]
+    pub factor: f32,
+    #[expect(missing_docs)]
+    pub range: Pixels,
+    #[expect(missing_docs)]
+    pub hardness: f32,
+    #[expect(missing_docs)]
+    pub convergence: f32,
+    #[expect(missing_docs)]
+    pub opposite: f32,
+}
+
+/// Colors just outside the edge spilling onto the material: what is
+/// `distance` outside is mixed in, saturated, within `width` of the edge.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Bleed {
+    #[expect(missing_docs)]
+    pub distance: Pixels,
+    #[expect(missing_docs)]
+    pub width: Pixels,
+    #[expect(missing_docs)]
+    pub strength: f32,
+}
+
+/// A soft shadow around the material: `opacity` darkening that falls off as
+/// `exp(-x / expand)` with the distance `x` from the moved shape, as in
+/// liquid-glass-studio.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct BackdropShadow {
+    #[expect(missing_docs)]
+    pub offset: Point<Pixels>,
+    #[expect(missing_docs)]
+    pub expand: Pixels,
+    #[expect(missing_docs)]
+    pub opacity: f32,
+}
+
+/// Light spreading from `position`, in window coordinates as pointer events
+/// give it, over `radius`, mixed toward white by `strength`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Touch {
+    #[expect(missing_docs)]
+    pub position: Point<Pixels>,
+    #[expect(missing_docs)]
+    pub radius: Pixels,
+    #[expect(missing_docs)]
+    pub strength: f32,
+}
+
+/// The most pieces in a [`GlassShapes`].
+pub const MAX_GLASS_SHAPES: usize = 8;
+
+/// A piece of a [`GlassShapes`]: a rounded rectangle relative to the bounds.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GlassShape {
+    #[expect(missing_docs)]
+    pub bounds: Bounds<Pixels>,
+    #[expect(missing_docs)]
+    pub corner_radius: Pixels,
+}
+
+/// Pieces of glass drawn as one material: their distance fields join with a
+/// smooth minimum, so pieces closer than about `smoothness` flow together and
+/// pull apart like drops. Moving or resizing a piece morphs it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassShapes {
+    shapes: [GlassShape; MAX_GLASS_SHAPES],
+    count: usize,
+    /// How far the union reaches between pieces.
+    pub smoothness: Pixels,
+}
+
+impl GlassShapes {
+    /// Up to [`MAX_GLASS_SHAPES`] pieces; the rest are dropped.
+    pub fn new(smoothness: Pixels, shapes: &[GlassShape]) -> Self {
+        debug_assert!(
+            shapes.len() <= MAX_GLASS_SHAPES,
+            "at most {MAX_GLASS_SHAPES} pieces"
+        );
+        let count = shapes.len().min(MAX_GLASS_SHAPES);
+        let mut array = [GlassShape::default(); MAX_GLASS_SHAPES];
+        array[..count].copy_from_slice(&shapes[..count]);
+        Self {
+            shapes: array,
+            count,
+            smoothness,
+        }
+    }
+
+    /// The pieces.
+    pub fn shapes(&self) -> &[GlassShape] {
+        &self.shapes[..self.count]
+    }
+
+    fn to_paint(&self, origin: Point<Pixels>, scale_factor: f32) -> PaintGlassShapes {
+        let mut bounds = [Bounds::default(); MAX_GLASS_SHAPES];
+        let mut radii = [ScaledPixels(0.0); MAX_GLASS_SHAPES];
+        for (index, shape) in self.shapes().iter().enumerate() {
+            bounds[index] =
+                Bounds::new(origin + shape.bounds.origin, shape.bounds.size).scale(scale_factor);
+            let half = shape.bounds.size.width.min(shape.bounds.size.height) / 2.0;
+            let radius = shape.corner_radius.min(half).max(Pixels::ZERO);
+            radii[index] = radius.scale(scale_factor);
+        }
+        PaintGlassShapes {
+            bounds,
+            radii,
+            count: self.count,
+            smoothness: self.smoothness.scale(scale_factor),
         }
     }
 }
@@ -421,19 +650,105 @@ pub struct PaintGlow {
 #[expect(missing_docs)]
 pub struct PaintBackdrop {
     pub blur: ScaledPixels,
+    pub edge_blur: Option<ScaledPixels>,
     pub saturation: f32,
     pub black: f32,
     pub white: f32,
     pub tint: Hsla,
     pub corner_radii: Corners<ScaledPixels>,
+    pub shapes: Option<PaintGlassShapes>,
+    pub refraction: Option<PaintRefraction>,
+    pub fresnel: Option<PaintFresnel>,
+    pub glare: Option<PaintGlare>,
+    pub bleed: Option<PaintBleed>,
+    pub shadow: Option<PaintBackdropShadow>,
+    pub touch: Option<PaintTouch>,
     pub noise: f32,
 }
 
 impl PaintBackdrop {
     /// How far outside the bounds the material reads what is behind.
     pub fn read_spread(&self) -> ScaledPixels {
-        ScaledPixels((self.blur.0 * 3.0).ceil())
+        let bleed = self.bleed.map_or(0.0, |bleed| bleed.distance.0);
+        let blur = self.blur.0.max(self.edge_blur.map_or(0.0, |blur| blur.0));
+        ScaledPixels((blur * 3.0 + bleed).ceil())
     }
+
+    /// How far outside the bounds the shadow reaches: where `exp(-x / expand)`
+    /// is under 1%.
+    pub fn shadow_spread(&self) -> ScaledPixels {
+        ScaledPixels(self.shadow.map_or(0.0, |shadow| {
+            (shadow.offset.x.0.abs().max(shadow.offset.y.0.abs()) + shadow.expand.0 * 4.6).ceil()
+        }))
+    }
+}
+
+/// [`GlassShapes`] in device pixels and window coordinates.
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs)]
+pub struct PaintGlassShapes {
+    pub bounds: [Bounds<ScaledPixels>; MAX_GLASS_SHAPES],
+    pub radii: [ScaledPixels; MAX_GLASS_SHAPES],
+    pub count: usize,
+    pub smoothness: ScaledPixels,
+}
+
+/// A [`Refraction`] in device pixels.
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs)]
+pub struct PaintRefraction {
+    pub thickness: ScaledPixels,
+    pub distance: ScaledPixels,
+    pub index: f32,
+    pub dispersion: f32,
+}
+
+/// A [`Fresnel`] with its range as a falloff per device pixel.
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs)]
+pub struct PaintFresnel {
+    pub falloff: f32,
+    pub hardness: f32,
+    pub factor: f32,
+}
+
+/// A [`Glare`] with its range as a falloff per device pixel.
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs)]
+pub struct PaintGlare {
+    pub angle: Radians,
+    pub factor: f32,
+    pub falloff: f32,
+    pub hardness: f32,
+    pub convergence: f32,
+    pub opposite: f32,
+}
+
+/// A [`Bleed`] in device pixels.
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs)]
+pub struct PaintBleed {
+    pub distance: ScaledPixels,
+    pub width: ScaledPixels,
+    pub strength: f32,
+}
+
+/// A [`BackdropShadow`] in device pixels.
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs)]
+pub struct PaintBackdropShadow {
+    pub offset: Point<ScaledPixels>,
+    pub expand: ScaledPixels,
+    pub opacity: f32,
+}
+
+/// A [`Touch`] in device pixels and window coordinates.
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs)]
+pub struct PaintTouch {
+    pub position: Point<ScaledPixels>,
+    pub radius: ScaledPixels,
+    pub strength: f32,
 }
 
 /// Where an effect layer is composited among the primitives of a scene.

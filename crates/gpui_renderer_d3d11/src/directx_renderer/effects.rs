@@ -15,8 +15,8 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    BlendMode, Bounds, EffectContent, EffectLayer, PaintBackdrop, Rgba, ScaledPixels, Scene,
-    quad_depth_scale,
+    BlendMode, Bounds, EffectContent, EffectLayer, MAX_GLASS_SHAPES, PaintBackdrop, Rgba,
+    ScaledPixels, Scene, quad_depth_scale,
 };
 use windows::{
     Win32::Graphics::{
@@ -68,6 +68,7 @@ const COMPOSITE_BLEND: u32 = 2;
 const SMOOTH_LAYER: u32 = 1;
 const SMOOTH_GLOW: u32 = 2;
 const SMOOTH_BACKDROP: u32 = 4;
+const SMOOTH_EDGE: u32 = 8;
 // `BlurParams::mode`, as in shaders.hlsl.
 const BLUR_GAUSSIAN: u32 = 0;
 const BLUR_DOWNSAMPLE: u32 = 1;
@@ -163,10 +164,12 @@ struct Blurred {
     downscale: f32,
 }
 
-/// A copy of what is behind a layer.
+/// A copy of what is behind a layer, and for a glass edge that is less
+/// blurred, a second one from the same origin.
 #[derive(Clone, Copy)]
 struct Backdrop {
     image: Blurred,
+    edge: Option<Blurred>,
     origin: [f32; 2],
 }
 
@@ -319,15 +322,21 @@ impl D3D11Renderer {
 
             if let Some(backdrop) = effect.backdrop {
                 let read = effect.transformed_bounds().dilate(backdrop.read_spread());
-                if let Some(copy) = self.read_backdrop(target, read, backdrop.blur.0)? {
+                let edge_sigma = backdrop.edge_blur.map(|blur| blur.0);
+                if let Some(copy) = self.read_backdrop(target, read, backdrop.blur.0, edge_sigma)? {
                     let pool = &self.effects.pool;
                     let mut params = CompositeParams::new(layer, content);
                     params.mode = COMPOSITE_BACKDROP;
-                    params.rect = rect(effect.bounds);
+                    // The shadow is drawn around the bounds.
+                    params.rect = rect(effect.bounds.dilate(backdrop.shadow_spread()));
                     params.set_clip(effect.bounds, backdrop.corner_radii);
                     params.set_material(&backdrop);
                     params.set_backdrop(&copy, pool.size(copy.image.texture));
-                    let textures = [None, None, None, pool.view(copy.image.texture)];
+                    let mut textures = [None, None, None, pool.view(copy.image.texture), None];
+                    if let Some(edge) = &copy.edge {
+                        params.set_edge(edge, pool.size(edge.texture));
+                        textures[4] = pool.view(edge.texture);
+                    }
                     self.composite(&params, textures)?;
                     self.release_backdrop(copy);
                 }
@@ -336,11 +345,11 @@ impl D3D11Renderer {
             if let Some(prepared) = self.effects.layers[layer.content] {
                 let backdrop = match effect.blend {
                     BlendMode::Normal => None,
-                    _ => self.read_backdrop(target, effect.transformed_bounds(), 0.0)?,
+                    _ => self.read_backdrop(target, effect.transformed_bounds(), 0.0, None)?,
                 };
                 let pool = &self.effects.pool;
                 let mut params = CompositeParams::new(layer, content);
-                let mut textures = [None, None, None, None];
+                let mut textures = [None, None, None, None, None];
                 if let Some(sharp) = prepared.sharp {
                     params.set_sharp(pool.size(sharp));
                     textures[0] = pool.view(sharp);
@@ -377,7 +386,7 @@ impl D3D11Renderer {
     fn composite(
         &self,
         params: &CompositeParams,
-        textures: [Option<ID3D11ShaderResourceView>; 4],
+        textures: [Option<ID3D11ShaderResourceView>; 5],
     ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let context = &devices.device_context;
@@ -398,17 +407,19 @@ impl D3D11Renderer {
             context.OMSetBlendState(&self.effects.premultiplied_blend, None, 0xFFFFFFFF);
             context.OMSetDepthStencilState(&self.effects.depth_test, 0);
             context.Draw(4, 0);
-            context.PSSetShaderResources(4, Some(&[None, None, None, None]));
+            context.PSSetShaderResources(4, Some(&[None, None, None, None, None]));
         }
         Ok(())
     }
 
-    /// Copies the part of `target` under `read`, blurred with `sigma`.
+    /// Copies the part of `target` under `read`, blurred with `sigma`, and
+    /// with `edge_sigma` a second time for a glass edge.
     fn read_backdrop(
         &mut self,
         target: &PassTarget,
         read: Bounds<ScaledPixels>,
         sigma: f32,
+        edge_sigma: Option<f32>,
     ) -> Result<Option<Backdrop>> {
         let read = read.intersect(&target.bounds());
         let left = (read.origin.x.0.floor() - target.origin[0]).max(0.0) as u32;
@@ -448,10 +459,17 @@ impl D3D11Renderer {
             size,
             downscale: 1.0,
         };
-        let image = self.blur(copy, sigma, true)?;
+        let edge = match edge_sigma {
+            Some(sigma) => Some(self.blur(copy, sigma, false)?),
+            None => None,
+        };
+        // The edge may be the copy itself, which must then stay.
+        let keep_copy = edge.is_some_and(|edge| edge.texture == copy.texture);
+        let image = self.blur(copy, sigma, !keep_copy)?;
         self.restore_pass(target)?;
         Ok(Some(Backdrop {
             image,
+            edge,
             origin: [
                 target.origin[0] + left as f32,
                 target.origin[1] + top as f32,
@@ -461,6 +479,9 @@ impl D3D11Renderer {
 
     fn release_backdrop(&mut self, backdrop: Backdrop) {
         self.effects.pool.release(backdrop.image.texture);
+        if let Some(edge) = backdrop.edge {
+            self.effects.pool.release(edge.texture);
+        }
     }
 
     /// Drops the effect textures that frames stopped using a while ago. Called
@@ -852,9 +873,38 @@ struct CompositeParams {
     backdrop_max: [f32; 2],
     tone: [f32; 2],
     tint: [f32; 4],
+    edge_scale: [f32; 2],
+    edge_max: [f32; 2],
+    refraction_thickness: f32,
+    refraction_distance: f32,
+    refraction_index: f32,
+    dispersion: f32,
+    fresnel_falloff: f32,
+    fresnel_hardness: f32,
+    fresnel_factor: f32,
     noise: f32,
+    glare_angle: f32,
+    glare_factor: f32,
+    glare_falloff: f32,
+    glare_hardness: f32,
+    glare_convergence: f32,
+    glare_opposite: f32,
+    bleed_distance: f32,
+    bleed_width: f32,
+    bleed_strength: f32,
     smooth: u32,
-    pad: [f32; 2],
+    shape_count: u32,
+    shape_smoothness: f32,
+    shadow_offset: [f32; 2],
+    shadow_expand: f32,
+    shadow_opacity: f32,
+    touch_position: [f32; 2],
+    touch_radius: f32,
+    touch_strength: f32,
+    edge_reach: f32,
+    pad: [f32; 3],
+    shapes: [[f32; 4]; MAX_GLASS_SHAPES],
+    shape_radii: [f32; MAX_GLASS_SHAPES],
 }
 
 impl CompositeParams {
@@ -939,6 +989,18 @@ impl CompositeParams {
         self.set_smooth(image, SMOOTH_BACKDROP);
     }
 
+    fn set_edge(&mut self, image: &Blurred, texture_size: [u32; 2]) {
+        self.edge_scale = [
+            1.0 / (texture_size[0] as f32 * image.downscale),
+            1.0 / (texture_size[1] as f32 * image.downscale),
+        ];
+        self.edge_max = [
+            (image.size[0] as f32 - 0.5) / texture_size[0] as f32,
+            (image.size[1] as f32 - 0.5) / texture_size[1] as f32,
+        ];
+        self.set_smooth(image, SMOOTH_EDGE);
+    }
+
     /// Images blurred at a lower resolution are magnified through a B-spline.
     fn set_smooth(&mut self, image: &Blurred, bit: u32) {
         if image.downscale > 1.0 {
@@ -951,6 +1013,56 @@ impl CompositeParams {
         self.tone = [backdrop.black, backdrop.white];
         let tint = Rgba::from(backdrop.tint);
         self.tint = [tint.r, tint.g, tint.b, tint.a];
+        // Where `(1 - x * falloff + hardness)^5` reaches zero.
+        let light_reach = |falloff: f32, hardness: f32| (1.0 + hardness) / falloff.max(1e-6);
+        let mut reach = 0.0_f32;
+        if let Some(refraction) = backdrop.refraction {
+            self.refraction_thickness = refraction.thickness.0;
+            self.refraction_distance = refraction.distance.0;
+            self.refraction_index = 1.0 / refraction.index.max(1.0);
+            self.dispersion = refraction.dispersion;
+            reach = reach.max(refraction.thickness.0);
+        }
+        if let Some(fresnel) = backdrop.fresnel {
+            self.fresnel_falloff = fresnel.falloff;
+            self.fresnel_hardness = fresnel.hardness;
+            self.fresnel_factor = fresnel.factor;
+            reach = reach.max(light_reach(fresnel.falloff, fresnel.hardness));
+        }
+        if let Some(glare) = backdrop.glare {
+            self.glare_angle = glare.angle.0;
+            self.glare_factor = glare.factor;
+            self.glare_falloff = glare.falloff;
+            self.glare_hardness = glare.hardness;
+            self.glare_convergence = glare.convergence;
+            self.glare_opposite = glare.opposite;
+            reach = reach.max(light_reach(glare.falloff, glare.hardness));
+        }
+        if let Some(bleed) = backdrop.bleed {
+            self.bleed_distance = bleed.distance.0;
+            self.bleed_width = bleed.width.0;
+            self.bleed_strength = bleed.strength;
+            reach = reach.max(bleed.width.0);
+        }
+        self.edge_reach = reach;
+        if let Some(shadow) = backdrop.shadow {
+            self.shadow_offset = [shadow.offset.x.0, shadow.offset.y.0];
+            self.shadow_expand = shadow.expand.0;
+            self.shadow_opacity = shadow.opacity;
+        }
+        if let Some(touch) = backdrop.touch {
+            self.touch_position = [touch.position.x.0, touch.position.y.0];
+            self.touch_radius = touch.radius.0;
+            self.touch_strength = touch.strength;
+        }
+        if let Some(shapes) = backdrop.shapes {
+            self.shape_count = shapes.count as u32;
+            self.shape_smoothness = shapes.smoothness.0;
+            for index in 0..shapes.count {
+                self.shapes[index] = rect(shapes.bounds[index]);
+                self.shape_radii[index] = shapes.radii[index].0;
+            }
+        }
         self.noise = backdrop.noise;
     }
 }

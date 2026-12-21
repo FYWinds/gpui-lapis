@@ -157,9 +157,11 @@ pub use easing::{
     bounce, ease_in_out, ease_out_quint, heartbeat, linear, pulsating_between, quadratic,
 };
 pub use effect::{
-    Backdrop, BlendMode, Effect, EffectContent, EffectLayer, EffectTransform, Glow, LinearMask,
-    MAX_MASK_STOPS, MaskStop, PaintBackdrop, PaintEffect, PaintGlow, PaintMask, WithEffect,
-    mask_stop, with_effect,
+    Backdrop, BackdropShadow, Bleed, BlendMode, Effect, EffectContent, EffectLayer,
+    EffectTransform, Fresnel, Glare, GlassShape, GlassShapes, Glow, LinearMask, MAX_GLASS_SHAPES,
+    MAX_MASK_STOPS, MaskStop, PaintBackdrop, PaintBackdropShadow, PaintBleed, PaintEffect,
+    PaintFresnel, PaintGlare, PaintGlassShapes, PaintGlow, PaintMask, PaintRefraction, PaintTouch,
+    Refraction, Touch, WithEffect, mask_stop, with_effect,
 };
 pub use element::{
     AnyElement, Drawable, Element, Empty, GlobalElementId, IntoElement, ParentElement, Render,
