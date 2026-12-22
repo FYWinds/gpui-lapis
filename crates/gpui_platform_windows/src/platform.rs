@@ -1360,6 +1360,7 @@ impl Drop for WindowsPlatform {
             if let Some(notification) = self.power_saving_notification.borrow_mut().take() {
                 UnregisterPowerSettingNotification(notification).log_err();
             }
+            self.inner.foreground.stop_waking();
             DestroyWindow(self.handle)
                 .context("Destroying platform window")
                 .log_err();
@@ -1720,6 +1721,23 @@ mod tests {
             }
         }
         assert_eq!(completed.get(), 6);
+        Ok(())
+    }
+
+    #[test]
+    fn foreground_tasks_do_not_wake_a_destroyed_platform_window() -> anyhow::Result<()> {
+        use windows::Win32::Foundation::{ERROR_SUCCESS, GetLastError, SetLastError};
+
+        let platform = super::WindowsPlatform::new(true)?;
+        // Keeps the queue open, as it is until the platform has been dropped.
+        let inner = platform.inner.clone();
+        drop(platform);
+
+        // SAFETY: These only access the last error of this thread.
+        unsafe { SetLastError(ERROR_SUCCESS) };
+        inner.foreground.executor().spawn(async {}).detach();
+        // SAFETY: As above.
+        assert_eq!(unsafe { GetLastError() }, ERROR_SUCCESS);
         Ok(())
     }
 

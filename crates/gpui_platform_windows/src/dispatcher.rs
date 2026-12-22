@@ -100,6 +100,12 @@ impl ForegroundQueue {
         Some(runnable)
     }
 
+    /// Call before the platform window is destroyed. Background work can still
+    /// finish after that, and there is no longer anyone to wake for it.
+    pub(crate) fn stop_waking(&self) {
+        self.dispatcher.wake_posted.store(true, Ordering::Release);
+    }
+
     /// The size/move timer does not consume the posted wake or own its flag.
     pub(crate) fn drain_during_resize(&self) {
         for runnable in self.receiver.clone().try_iter().map_while(Result::ok) {
