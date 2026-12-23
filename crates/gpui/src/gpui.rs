@@ -158,11 +158,11 @@ pub use easing::{
 };
 pub use effect::{
     Backdrop, BackdropProbe, BackdropShadow, Bleed, BlendMode, CustomShader, Effect, EffectContent,
-    EffectLayer, EffectTransform, Fresnel, Glare, GlassShape, GlassShapes, Glow, LinearMask,
-    MAX_GLASS_SHAPES, MAX_MASK_STOPS, MaskStop, PaintBackdrop, PaintBackdropShadow, PaintBleed,
-    PaintEffect, PaintFresnel, PaintGlare, PaintGlassShapes, PaintGlow, PaintMask, PaintRefraction,
-    PaintShader, PaintTouch, ProbeId, Refraction, SHADER_PARAMS, ShaderUniforms, Touch, WithEffect,
-    mask_stop, with_effect,
+    EffectLayer, EffectTransform, GlassShape, GlassShapes, Glow, LinearMask, MAX_GLASS_SHAPES,
+    MAX_MASK_STOPS, MaskStop, Outline, PaintBackdrop, PaintBackdropShadow, PaintBleed, PaintEffect,
+    PaintGlassShapes, PaintGlow, PaintMask, PaintOutline, PaintRefraction, PaintRim, PaintShader,
+    PaintSurroundings, PaintTouch, ProbeId, Refraction, Rim, SHADER_PARAMS, ShaderUniforms,
+    Surroundings, Touch, WithEffect, mask_stop, with_effect,
 };
 pub use element::{
     AnyElement, Drawable, Element, Empty, GlobalElementId, IntoElement, ParentElement, Render,

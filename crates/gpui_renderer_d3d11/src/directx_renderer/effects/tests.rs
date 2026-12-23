@@ -4,12 +4,14 @@ use anyhow::Result;
 use gpui::{
     AnyElement, Backdrop, BackdropProbe, BgraImage, Bounds, Context, Corners, CustomShader,
     DevicePixels, Effect, GlassShape, GlassShapes, HeadlessAppContext, IntoElement,
-    ParentElement as _, PlatformAtlas, PlatformHeadlessRenderer, Render, Scene, ShaderUniforms,
-    Size, Styled as _, Window, WindowHandle, blue, canvas, div, hsla, point, px, red, size,
-    with_effect,
+    ParentElement as _, PlatformAtlas, PlatformHeadlessRenderer, Refraction, Render, ScaledPixels,
+    Scene, ShaderUniforms, Size, Styled as _, Surroundings, Window, WindowHandle, black, blue,
+    canvas, div, hsla, point, px, red, size, white, with_effect,
 };
 
-use super::{POOL_IDLE_LIFETIME, PROBE_READBACKS};
+use super::{
+    BackdropRead, LayerReach, POOL_IDLE_LIFETIME, PROBE_READBACKS, SharedRead, share_backdrops,
+};
 use crate::D3D11HeadlessRenderer;
 
 /// Lets a test reach the renderer that draws its window.
@@ -280,4 +282,275 @@ fn last_frame_is_measured_when_no_frame_follows() {
     assert_eq!(last, id);
     assert!((luminance - 0.9).abs() < 0.01, "{luminance}");
     assert!(renderer.renderer().take_backdrop_readings().is_empty());
+}
+
+/// A pane of `backdrop` over the whole window, on a black left and a white
+/// right half.
+fn over_an_edge(backdrop: Backdrop) -> AnyElement {
+    let right = div().absolute().left(px(50.)).top_0().size_full();
+    div()
+        .size_full()
+        .bg(black())
+        .child(right.bg(white()))
+        .child(with_effect(
+            div().absolute().inset_0(),
+            Effect::new().backdrop(backdrop),
+        ))
+        .into_any_element()
+}
+
+#[test]
+fn backdrop_blur_has_the_deviation_asked_for() {
+    let mut stage = Stage::new();
+    // On and between the levels it is mixed from.
+    for sigma in [0.4, 0.6, 0.8, 1.0, 1.4, 2.0, 3.0, 4.5, 6.0, 9.0] {
+        let image = stage.draw(move || {
+            over_an_edge(Backdrop {
+                blur: px(sigma),
+                ..Backdrop::default()
+            })
+        });
+        // The slope of a blurred edge is the blur's density.
+        let level = |x: usize| f32::from(pixel(&image, x as f32 / 2.0, 50.)[1]) / 255.0;
+        let steps: Vec<f32> = (1..200).map(|x| level(x) - level(x - 1)).collect();
+        assert!(steps.iter().all(|step| *step >= -0.005), "{sigma} rings");
+        let variance: f32 = steps
+            .iter()
+            .enumerate()
+            .map(|(x, step)| step * (x as f32 + 1.0 - 100.0).powi(2))
+            .sum();
+        let measured = variance.max(0.0).sqrt() / 2.0;
+        assert!(
+            (measured - sigma).abs() < 0.1 + sigma * 0.08,
+            "{sigma} came out as {measured}"
+        );
+    }
+}
+
+#[test]
+fn backdrop_stays_still_under_moving_glass() {
+    let mut stage = Stage::new();
+    let mut before: Option<BgraImage> = None;
+    for step in 0..8 {
+        let image = stage.draw(move || {
+            let bars = (0..10).map(|bar| {
+                let bar = div().absolute().left(px(bar as f32 * 10. + 1.));
+                bar.top_0().h_full().w(px(3.)).bg(white())
+            });
+            let glass = Effect::new().backdrop(Backdrop {
+                blur: px(5.),
+                ..Backdrop::default()
+            });
+            let moving = div()
+                .absolute()
+                .left(px(step as f32 * 0.5))
+                .top(px(step as f32 * 1.5))
+                .size(px(80.));
+            div()
+                .size_full()
+                .bg(black())
+                .children(bars)
+                .child(with_effect(moving, glass))
+                .into_any_element()
+        });
+        if let Some(before) = &before {
+            for x in 20..70 {
+                let (now, then) = (
+                    pixel(&image, x as f32, 45.)[0],
+                    pixel(before, x as f32, 45.)[0],
+                );
+                assert!(now.abs_diff(then) <= 1, "{x} in step {step}: {then}, {now}");
+            }
+        }
+        before = Some(image);
+    }
+}
+
+#[test]
+fn glass_edge_shows_what_is_further_inside() {
+    let image = Stage::new().draw(|| {
+        let glass = Effect::new().backdrop(Backdrop {
+            refraction: Some(Refraction {
+                depth: px(10.),
+                distance: px(20.),
+            }),
+            ..Backdrop::default()
+        });
+        let below = div().absolute().left_0().top(px(70.)).size_full();
+        let pane = div()
+            .absolute()
+            .left(px(10.))
+            .top(px(20.))
+            .w(px(80.))
+            .h(px(60.));
+        div()
+            .size_full()
+            .bg(red())
+            .child(below.bg(blue()))
+            .child(with_effect(pane, glass))
+            .into_any_element()
+    });
+    // The blue band ends 10 inside the edge. The bevel brings what is above it
+    // to the edge, and leaves what is as deep as it is wide.
+    assert_eq!(pixel(&image, 50., 79.), RED);
+    assert_eq!(pixel(&image, 50., 71.), BLUE);
+    assert_eq!(pixel(&image, 50., 85.), BLUE);
+}
+
+#[test]
+fn small_glass_bends_nothing_in_from_beyond_it() {
+    let image = Stage::new().draw(|| {
+        let glass = Effect::new().backdrop(Backdrop {
+            corner_radii: Corners::all(px(40.)),
+            refraction: Some(Refraction {
+                depth: px(30.),
+                distance: px(60.),
+            }),
+            ..Backdrop::default()
+        });
+        let small = div()
+            .absolute()
+            .left(px(20.))
+            .top(px(45.))
+            .w(px(60.))
+            .h(px(10.));
+        div()
+            .size_full()
+            .bg(blue())
+            .child(small.bg(red()).child(with_effect(div().size_full(), glass)))
+            .into_any_element()
+    });
+    for y in [46., 48., 50., 52., 54.] {
+        assert_eq!(pixel(&image, 50., y), RED, "{y}");
+    }
+}
+
+#[test]
+fn light_surroundings_darken_and_a_light_spot_does_not() {
+    let mut stage = Stage::new();
+    let mut lightness = |width: f32| {
+        let image = stage.draw(move || {
+            let spot = div()
+                .absolute()
+                .left(px(50. - width / 2.))
+                .top(px(50. - width / 2.))
+                .size(px(width));
+            let glass = Effect::new().backdrop(Backdrop {
+                surroundings: Some(Surroundings {
+                    blur: px(12.),
+                    darken: 0.5,
+                    lighten: 0.,
+                }),
+                ..Backdrop::default()
+            });
+            div()
+                .size_full()
+                .bg(black())
+                .child(spot.bg(white()))
+                .child(with_effect(div().absolute().inset_0(), glass))
+                .into_any_element()
+        });
+        pixel(&image, 50., 50.)[1]
+    };
+    assert!(lightness(4.) > 240);
+    assert!(lightness(100.).abs_diff(128) <= 2);
+}
+
+#[test]
+fn glass_corners_set_in_gradually() {
+    let image = Stage::new().draw(|| {
+        let glass = Effect::new().backdrop(Backdrop {
+            tint: blue(),
+            corner_radii: Corners::all(px(20.)),
+            ..Backdrop::default()
+        });
+        let pane = div().absolute().left_0().top_0().size(px(100.));
+        div()
+            .size_full()
+            .bg(red())
+            .child(with_effect(pane, glass))
+            .into_any_element()
+    });
+    // A circular corner would leave the edge 20 from the corner.
+    assert_ne!(pixel(&image, 22., 0.), BLUE);
+    assert_eq!(pixel(&image, 32., 0.), BLUE);
+    assert_eq!(pixel(&image, 7., 7.), BLUE);
+    assert_eq!(pixel(&image, 5., 5.), RED);
+}
+
+/// A layer that is drawn at `bounds` and shows what is 5 around them, but
+/// averages 20 around them.
+fn glass(x: f32, y: f32, width: f32, height: f32) -> LayerReach {
+    let scaled = |value: f32| ScaledPixels::from(value);
+    let drawn = Bounds::new(
+        point(scaled(x), scaled(y)),
+        size(scaled(width), scaled(height)),
+    );
+    LayerReach {
+        drawn,
+        read: Some(BackdropRead {
+            area: drawn.dilate(scaled(20.)),
+            visible: drawn.dilate(scaled(5.)),
+            last_level: 3,
+        }),
+    }
+}
+
+/// A layer without glass at these bounds.
+fn plain(x: f32, y: f32, width: f32, height: f32) -> LayerReach {
+    LayerReach {
+        read: None,
+        ..glass(x, y, width, height)
+    }
+}
+
+#[test]
+fn layers_side_by_side_share_a_backdrop() {
+    let layers = [
+        glass(0., 0., 60., 36.),
+        plain(0., 0., 60., 36.),
+        glass(70., 0., 200., 36.),
+        glass(280., 0., 60., 36.),
+    ];
+    let (shared, assigned) = share_backdrops(&layers);
+    assert_eq!(assigned, [Some(0), None, Some(0), Some(0)]);
+    let scaled = |value: f32| ScaledPixels::from(value);
+    let area = Bounds::new(
+        point(scaled(-20.), scaled(-20.)),
+        size(scaled(380.), scaled(76.)),
+    );
+    let expected = SharedRead {
+        area,
+        last_level: 3,
+        last_layer: 3,
+    };
+    assert_eq!(shared, [expected]);
+}
+
+#[test]
+fn layers_that_show_each_other_or_are_far_apart_read_for_themselves() {
+    // The second lies on the first. The third shows the first at its edge, but
+    // nothing of the second, which was drawn after their copy was made.
+    let stacked = [
+        glass(0., 0., 100., 100.),
+        glass(10., 10., 80., 80.),
+        glass(103., 0., 100., 100.),
+    ];
+    assert_eq!(
+        share_backdrops(&stacked).1,
+        [Some(0), Some(1), Some(1)],
+        "stacked"
+    );
+    let covered = [
+        glass(0., 0., 60., 36.),
+        plain(60., 0., 60., 36.),
+        glass(70., 0., 60., 36.),
+    ];
+    assert_eq!(
+        share_backdrops(&covered).1,
+        [Some(0), None, Some(1)],
+        "covered"
+    );
+    let apart = [glass(0., 0., 200., 900.), glass(0., 950., 1600., 64.)];
+    assert_eq!(share_backdrops(&apart).1, [Some(0), Some(1)], "apart");
 }

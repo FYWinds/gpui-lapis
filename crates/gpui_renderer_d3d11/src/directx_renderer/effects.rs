@@ -18,12 +18,13 @@ use std::{
 use anyhow::{Context as _, Result};
 use gpui::{
     BlendMode, Bounds, CustomShader, EffectContent, EffectLayer, MAX_GLASS_SHAPES, PaintBackdrop,
-    PaintShader, ProbeId, Rgba, ScaledPixels, Scene, quad_depth_scale,
+    PaintShader, ProbeId, Radians, Rgba, ScaledPixels, Scene, quad_depth_scale,
 };
 use windows::{
     Win32::Graphics::{
         Direct3D::{
             D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, D3D_PRIMITIVE_TOPOLOGY_TRIANGLESTRIP,
+            D3D_SRV_DIMENSION_TEXTURE2D,
             Fxc::{D3DCOMPILE_OPTIMIZATION_LEVEL3, D3DCompile},
             ID3DBlob,
         },
@@ -32,11 +33,13 @@ use windows::{
             D3D11_BLEND_DESC, D3D11_BLEND_INV_SRC_ALPHA, D3D11_BLEND_ONE, D3D11_BLEND_OP_ADD,
             D3D11_BLEND_ZERO, D3D11_BOX, D3D11_CLEAR_DEPTH, D3D11_COLOR_WRITE_ENABLE_ALL,
             D3D11_CPU_ACCESS_READ, D3D11_DEPTH_WRITE_MASK_ZERO, D3D11_MAP_FLAG_DO_NOT_WAIT,
-            D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT,
-            D3D11_USAGE_STAGING, D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer,
-            ID3D11DepthStencilState, ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext,
-            ID3D11PixelShader, ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D,
-            ID3D11VertexShader,
+            D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_RENDER_TARGET_VIEW_DESC,
+            D3D11_RENDER_TARGET_VIEW_DESC_0, D3D11_RTV_DIMENSION_TEXTURE2D,
+            D3D11_SHADER_RESOURCE_VIEW_DESC, D3D11_SHADER_RESOURCE_VIEW_DESC_0, D3D11_TEX2D_RTV,
+            D3D11_TEX2D_SRV, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+            D3D11_VIEWPORT, ID3D11BlendState, ID3D11Buffer, ID3D11DepthStencilState,
+            ID3D11DepthStencilView, ID3D11Device, ID3D11DeviceContext, ID3D11PixelShader,
+            ID3D11RenderTargetView, ID3D11ShaderResourceView, ID3D11Texture2D, ID3D11VertexShader,
         },
         Dxgi::{
             Common::{DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC},
@@ -75,12 +78,14 @@ const COMPOSITE_BLEND: u32 = 2;
 // Bits of `CompositeParams::smooth`, as in shaders.hlsl.
 const SMOOTH_LAYER: u32 = 1;
 const SMOOTH_GLOW: u32 = 2;
-const SMOOTH_BACKDROP: u32 = 4;
-const SMOOTH_EDGE: u32 = 8;
 // `BlurParams::mode`, as in shaders.hlsl.
 const BLUR_GAUSSIAN: u32 = 0;
 const BLUR_DOWNSAMPLE: u32 = 1;
 const BLUR_PROBE: u32 = 2;
+const BLUR_PYRAMID: u32 = 3;
+/// The most often a backdrop is halved. Its last level is blurred with a
+/// standard deviation of some 330 pixels; wider blurs stay at that.
+const MAX_BACKDROP_LEVELS: u32 = 8;
 /// Backdrop probes measured in a frame; more are ignored.
 const PROBE_SLOTS: usize = 16;
 /// Measured frames whose readings may be on their way from the GPU at a time.
@@ -288,13 +293,105 @@ struct Blurred {
     downscale: f32,
 }
 
-/// A copy of what is behind a layer, and for a glass edge that is less
-/// blurred, a second one from the same origin.
+/// A copy of what is behind a layer, or several next to each other, in the mip
+/// levels of a texture. Each level is blurred about twice as wide as the one
+/// before, and layers read between two of them for the blurs in between.
 #[derive(Clone, Copy)]
 struct Backdrop {
-    image: Blurred,
-    edge: Option<Blurred>,
+    texture: usize,
+    /// The window coordinates of the texture's corner. They are whole texels of
+    /// the last level, so that a layer in motion finds the same texels under
+    /// itself in every frame.
     origin: [f32; 2],
+    /// The texels of the first level that hold something: from, and to.
+    texels: [[u32; 2]; 2],
+    last_level: u32,
+}
+
+/// What a layer of a batch does to the target.
+struct LayerReach {
+    /// What it draws over, but for the shadow of glass.
+    drawn: Bounds<ScaledPixels>,
+    /// What it reads for its glass.
+    read: Option<BackdropRead>,
+}
+
+struct BackdropRead {
+    /// All that is read.
+    area: Bounds<ScaledPixels>,
+    /// The part that shows in the layer.
+    visible: Bounds<ScaledPixels>,
+    last_level: u32,
+}
+
+/// A backdrop shared by some layers of a batch.
+#[derive(Debug, PartialEq)]
+struct SharedRead {
+    area: Bounds<ScaledPixels>,
+    last_level: u32,
+    /// The last layer that reads it.
+    last_layer: usize,
+}
+
+/// Decides which layers of a batch read the same copy of what is behind them:
+/// for each layer the index of its copy, `None` for those that read nothing.
+///
+/// A layer can share the copy made for an earlier one if none of the layers
+/// from that one on draw over what shows in it, and does so where one copy of the
+/// whole area is less work than two.
+fn share_backdrops(layers: &[LayerReach]) -> (Vec<SharedRead>, Vec<Option<usize>>) {
+    let area = |bounds: &Bounds<ScaledPixels>| bounds.size.width.0 * bounds.size.height.0;
+    let mut shared: Vec<SharedRead> = Vec::new();
+    let mut firsts: Vec<usize> = Vec::new();
+    let assigned = layers
+        .iter()
+        .enumerate()
+        .map(|(layer, reach)| {
+            let read = reach.read.as_ref()?;
+            let fits = |index: &usize| {
+                let candidate = &shared[*index];
+                let undrawn = layers[firsts[*index]..layer]
+                    .iter()
+                    .all(|earlier| !earlier.drawn.intersects(&read.visible));
+                undrawn
+                    && area(&candidate.area.union(&read.area))
+                        <= area(&candidate.area) + area(&read.area)
+            };
+            let index = match (0..shared.len()).rev().find(fits) {
+                Some(index) => {
+                    let candidate = &mut shared[index];
+                    candidate.area = candidate.area.union(&read.area);
+                    candidate.last_level = candidate.last_level.max(read.last_level);
+                    candidate.last_layer = layer;
+                    index
+                }
+                None => {
+                    firsts.push(layer);
+                    shared.push(SharedRead {
+                        area: read.area,
+                        last_level: read.last_level,
+                        last_layer: layer,
+                    });
+                    shared.len() - 1
+                }
+            };
+            Some(index)
+        })
+        .collect();
+    (shared, assigned)
+}
+
+/// The last backdrop level that a blur with standard deviation `sigma` is mixed
+/// from, by the variances in shaders.hlsl.
+fn backdrop_level(sigma: f32) -> u32 {
+    const FIRST_LEVEL_VARIANCE: f32 = 2.0;
+    let variance = sigma * sigma;
+    if variance <= FIRST_LEVEL_VARIANCE {
+        return 0;
+    }
+    (1..MAX_BACKDROP_LEVELS)
+        .find(|level| variance <= (5.0 * 4.0_f32.powi(*level as i32) - 4.0) / 3.0)
+        .unwrap_or(MAX_BACKDROP_LEVELS)
 }
 
 enum BlurPass {
@@ -302,6 +399,17 @@ enum BlurPass {
     Downsample,
     /// A Gaussian along `axis` at the source's resolution.
     Gaussian { axis: [f32; 2], sigma: f32 },
+}
+
+impl Backdrop {
+    /// The texels of `level` that hold something.
+    fn texels_of(&self, level: u32) -> [[u32; 2]; 2] {
+        let [from, to] = self.texels;
+        [
+            from.map(|start| start >> level),
+            to.map(|end| end.div_ceil(1 << level)),
+        ]
+    }
 }
 
 impl EffectRenderer {
@@ -473,14 +581,47 @@ impl D3D11Renderer {
         target: &PassTarget,
         opaque: &mut OpaqueQuads,
     ) -> Result<()> {
-        for layer in layers {
+        let window = target.bounds();
+        let reaches: Vec<_> = layers
+            .iter()
+            .map(|layer| {
+                let content = &root.effect_contents()[layer.content];
+                let bounds = content.effect.transformed_bounds();
+                let read = content.effect.backdrop.and_then(|backdrop| {
+                    let spread = backdrop.read_spread();
+                    let area = bounds
+                        .dilate(spread)
+                        .intersect(&window)
+                        .intersect(&layer.content_mask.bounds.dilate(spread));
+                    (!area.is_empty()).then(|| BackdropRead {
+                        area,
+                        visible: area.intersect(&bounds.dilate(backdrop.visible_spread())),
+                        last_level: backdrop_level(backdrop.widest_blur().0),
+                    })
+                });
+                let is_bare_glass =
+                    content.effect.backdrop.is_some() && content.texture_bounds.is_empty();
+                LayerReach {
+                    drawn: if is_bare_glass { bounds } else { layer.bounds },
+                    read,
+                }
+            })
+            .collect();
+        let (shared, assigned) = share_backdrops(&reaches);
+        let mut copies: Vec<Option<Backdrop>> = shared.iter().map(|_| None).collect();
+
+        for (index, layer) in layers.iter().enumerate() {
             let content = &root.effect_contents()[layer.content];
             let effect = &content.effect;
 
-            if let Some(backdrop) = effect.backdrop {
-                let read = effect.transformed_bounds().dilate(backdrop.read_spread());
-                let edge_sigma = backdrop.edge_blur.map(|blur| blur.0);
-                if let Some(copy) = self.read_backdrop(target, read, backdrop.blur.0, edge_sigma)? {
+            if let (Some(backdrop), Some(copy_index)) = (effect.backdrop, assigned[index]) {
+                let read = &shared[copy_index];
+                let copy = match copies[copy_index] {
+                    Some(copy) => Some(copy),
+                    None => self.read_backdrop(target, read.area, read.last_level)?,
+                };
+                copies[copy_index] = copy;
+                if let Some(copy) = copy {
                     if let Some(id) = backdrop.probe {
                         self.measure_probe(id, &copy, effect.transformed_bounds(), target)?;
                     }
@@ -491,25 +632,22 @@ impl D3D11Renderer {
                     params.rect = rect(effect.bounds.dilate(backdrop.shadow_spread()));
                     params.set_clip(effect.bounds, backdrop.corner_radii);
                     params.set_material(&backdrop);
-                    params.set_backdrop(&copy, pool.size(copy.image.texture));
-                    let mut textures = [None, None, None, pool.view(copy.image.texture), None];
-                    if let Some(edge) = &copy.edge {
-                        params.set_edge(edge, pool.size(edge.texture));
-                        textures[4] = pool.view(edge.texture);
+                    params.set_backdrop(&copy, pool.size(copy.texture));
+                    self.composite(&params, [None, None, None, pool.view(copy.texture)])?;
+                    if read.last_layer == index {
+                        self.effects.pool.release(copy.texture);
                     }
-                    self.composite(&params, textures)?;
-                    self.release_backdrop(copy);
                 }
             }
 
             if let Some(prepared) = self.effects.layers[layer.content] {
                 let backdrop = match effect.blend {
                     BlendMode::Normal => None,
-                    _ => self.read_backdrop(target, effect.transformed_bounds(), 0.0, None)?,
+                    _ => self.read_backdrop(target, effect.transformed_bounds(), 0)?,
                 };
                 let pool = &self.effects.pool;
                 let mut params = CompositeParams::new(layer, content);
-                let mut textures = [None, None, None, None, None];
+                let mut textures = [None, None, None, None];
                 if let Some(sharp) = prepared.sharp {
                     params.set_sharp(pool.size(sharp));
                     textures[0] = pool.view(sharp);
@@ -524,12 +662,12 @@ impl D3D11Renderer {
                 }
                 if let Some(copy) = &backdrop {
                     params.mode = COMPOSITE_BLEND;
-                    params.set_backdrop(copy, pool.size(copy.image.texture));
-                    textures[3] = pool.view(copy.image.texture);
+                    params.set_backdrop(copy, pool.size(copy.texture));
+                    textures[3] = pool.view(copy.texture);
                 }
                 self.composite(&params, textures)?;
                 if let Some(copy) = backdrop {
-                    self.release_backdrop(copy);
+                    self.effects.pool.release(copy.texture);
                 }
             }
 
@@ -591,7 +729,7 @@ impl D3D11Renderer {
     fn composite(
         &self,
         params: &CompositeParams,
-        textures: [Option<ID3D11ShaderResourceView>; 5],
+        textures: [Option<ID3D11ShaderResourceView>; 4],
     ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let context = &devices.device_context;
@@ -612,19 +750,17 @@ impl D3D11Renderer {
             context.OMSetBlendState(&self.effects.premultiplied_blend, None, 0xFFFFFFFF);
             context.OMSetDepthStencilState(&self.effects.depth_test, 0);
             context.Draw(4, 0);
-            context.PSSetShaderResources(4, Some(&[None, None, None, None, None]));
+            context.PSSetShaderResources(4, Some(&[None, None, None, None]));
         }
         Ok(())
     }
 
-    /// Copies the part of `target` under `read`, blurred with `sigma`, and
-    /// with `edge_sigma` a second time for a glass edge.
+    /// Copies the part of `target` under `read` and halves it `last_level` times.
     fn read_backdrop(
         &mut self,
         target: &PassTarget,
         read: Bounds<ScaledPixels>,
-        sigma: f32,
-        edge_sigma: Option<f32>,
+        last_level: u32,
     ) -> Result<Option<Backdrop>> {
         let read = read.intersect(&target.bounds());
         let left = (read.origin.x.0.floor() - target.origin[0]).max(0.0) as u32;
@@ -636,9 +772,22 @@ impl D3D11Renderer {
         if right <= left || bottom <= top {
             return Ok(None);
         }
-        let size = [right - left, bottom - top];
-        let copy = self.acquire(size, false)?;
+        let grid = (1_u32 << last_level) as f32;
+        let window = [
+            target.origin[0] + left as f32,
+            target.origin[1] + top as f32,
+        ];
+        let origin = window.map(|start| (start / grid).floor() * grid);
+        let first = [
+            (window[0] - origin[0]) as u32,
+            (window[1] - origin[1]) as u32,
+        ];
+        let end = [first[0] + right - left, first[1] + bottom - top];
         let devices = self.devices.as_ref().context("devices missing")?;
+        let texture = self
+            .effects
+            .pool
+            .acquire_levels(&devices.device, end, last_level)?;
         let source_box = D3D11_BOX {
             left,
             top,
@@ -647,46 +796,73 @@ impl D3D11Renderer {
             bottom,
             back: 1,
         };
+        // SAFETY: the box is inside the target, and the texture has room for it
+        // at `first`.
         unsafe {
             devices.device_context.CopySubresourceRegion(
-                &self.effects.pool.textures[copy].texture,
+                &self.effects.pool.textures[texture].texture,
                 0,
-                0,
-                0,
+                first[0],
+                first[1],
                 0,
                 &target.texture,
                 0,
                 Some(&source_box),
             );
         }
-        let copy = Blurred {
-            texture: copy,
-            size,
-            downscale: 1.0,
+        let backdrop = Backdrop {
+            texture,
+            origin,
+            texels: [first, end],
+            last_level,
         };
-        let edge = match edge_sigma {
-            Some(sigma) => Some(self.blur(copy, sigma, false)?),
-            None => None,
-        };
-        // The edge may be the copy itself, which must then stay.
-        let keep_copy = edge.is_some_and(|edge| edge.texture == copy.texture);
-        let image = self.blur(copy, sigma, !keep_copy)?;
-        self.restore_pass(target)?;
-        Ok(Some(Backdrop {
-            image,
-            edge,
-            origin: [
-                target.origin[0] + left as f32,
-                target.origin[1] + top as f32,
-            ],
-        }))
+        for level in 0..last_level {
+            self.halve_backdrop(&backdrop, level)?;
+        }
+        if last_level > 0 {
+            self.restore_pass(target)?;
+        }
+        Ok(Some(backdrop))
     }
 
-    fn release_backdrop(&mut self, backdrop: Backdrop) {
-        self.effects.pool.release(backdrop.image.texture);
-        if let Some(edge) = backdrop.edge {
-            self.effects.pool.release(edge.texture);
-        }
+    /// Draws the level after `level` from it.
+    fn halve_backdrop(&self, backdrop: &Backdrop, level: u32) -> Result<()> {
+        let texture = &self.effects.pool.textures[backdrop.texture];
+        let [from, to] = backdrop.texels_of(level);
+        let texel = texture.size.map(|side| 1.0 / (side >> level) as f32);
+        let params = BlurParams {
+            source_scale: [2.0 * texel[0], 2.0 * texel[1]],
+            step: texel,
+            source_min: [
+                (from[0] as f32 + 0.5) * texel[0],
+                (from[1] as f32 + 0.5) * texel[1],
+            ],
+            source_max: [
+                (to[0] as f32 - 0.5) * texel[0],
+                (to[1] as f32 - 0.5) * texel[1],
+            ],
+            mode: BLUR_PYRAMID,
+            ..BlurParams::default()
+        };
+        let [from, to] = backdrop.texels_of(level + 1);
+        let viewport = D3D11_VIEWPORT {
+            TopLeftX: 0.0,
+            TopLeftY: 0.0,
+            Width: to[0] as f32,
+            Height: to[1] as f32,
+            MinDepth: 0.0,
+            MaxDepth: 1.0,
+        };
+        let views = &texture.levels;
+        let source = &views[level as usize];
+        let destination = &views[level as usize + 1];
+        debug_assert!(from[0] < to[0] && from[1] < to[1]);
+        self.draw_blur(
+            &params,
+            &destination.render_target_view,
+            viewport,
+            Some(source.shader_resource_view.clone()),
+        )
     }
 
     /// Measures the mean luminance of `backdrop` under `bounds` into the
@@ -710,12 +886,13 @@ impl D3D11Renderer {
                 self.effects.probes.row.insert(row).view.clone()
             }
         };
-        let image = &backdrop.image;
-        let [width, height] = self.effects.pool.size(image.texture);
-        let scale = [
-            1.0 / (width as f32 * image.downscale),
-            1.0 / (height as f32 * image.downscale),
-        ];
+        // One of 64 samples covers about this many pixels.
+        let sample = bounds.size.width.0.max(bounds.size.height.0) / 8.0;
+        let level = (sample.max(1.0).log2().ceil() as u32).min(backdrop.last_level);
+        let [from, to] = backdrop.texels_of(level);
+        let texture_size = self.effects.pool.size(backdrop.texture);
+        let scale = texture_size.map(|side| 1.0 / side as f32);
+        let texel = texture_size.map(|side| 1.0 / (side >> level) as f32);
         let params = BlurParams {
             step: [
                 (bounds.origin.x.0 - backdrop.origin[0]) * scale[0],
@@ -725,10 +902,15 @@ impl D3D11Renderer {
                 bounds.size.width.0 * scale[0],
                 bounds.size.height.0 * scale[1],
             ],
-            source_max: [
-                (image.size[0] as f32 - 0.5) / width as f32,
-                (image.size[1] as f32 - 0.5) / height as f32,
+            source_min: [
+                (from[0] as f32 + 0.5) * texel[0],
+                (from[1] as f32 + 0.5) * texel[1],
             ],
+            source_max: [
+                (to[0] as f32 - 0.5) * texel[0],
+                (to[1] as f32 - 0.5) * texel[1],
+            ],
+            level: level as f32,
             mode: BLUR_PROBE,
             ..BlurParams::default()
         };
@@ -740,7 +922,12 @@ impl D3D11Renderer {
             MinDepth: 0.0,
             MaxDepth: 1.0,
         };
-        self.draw_blur(&params, &view, viewport, image.texture)?;
+        self.draw_blur(
+            &params,
+            &view,
+            viewport,
+            self.effects.pool.view(backdrop.texture),
+        )?;
         self.effects.probes.ids.push(id);
         self.restore_pass(target)
     }
@@ -949,16 +1136,16 @@ impl D3D11Renderer {
             .render_target_view
             .as_ref()
             .context("layer texture without a view")?;
-        self.draw_blur(&params, view, viewport, source.texture)
+        self.draw_blur(&params, view, viewport, pool.view(source.texture))
     }
 
-    /// Runs the blur shader with `params` from the pooled texture `source`.
+    /// Runs the blur shader with `params` from `source`.
     fn draw_blur(
         &self,
         params: &BlurParams,
         destination: &ID3D11RenderTargetView,
         viewport: D3D11_VIEWPORT,
-        source: usize,
+        source: Option<ID3D11ShaderResourceView>,
     ) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
         let context = &devices.device_context;
@@ -977,7 +1164,7 @@ impl D3D11Renderer {
             context.VSSetShader(&self.effects.blur_vertex, None);
             context.PSSetShader(&self.effects.blur_fragment, None);
             context.PSSetSamplers(0, Some(slice::from_ref(&self.globals.sampler)));
-            context.PSSetShaderResources(4, Some(&[self.effects.pool.view(source)]));
+            context.PSSetShaderResources(4, Some(&[source]));
             context.OMSetBlendState(&self.effects.replace_blend, None, 0xFFFFFFFF);
             context.Draw(3, 0);
             context.PSSetShaderResources(4, Some(&[None]));
@@ -1006,12 +1193,19 @@ struct PooledTexture {
     render_target_view: Option<ID3D11RenderTargetView>,
     shader_resource_view: Option<ID3D11ShaderResourceView>,
     depth_stencil_view: Option<ID3D11DepthStencilView>,
+    /// Views of the single mip levels, for a texture that has several.
+    levels: Vec<LevelViews>,
     size: [u32; 2],
     in_use: bool,
     /// Whether the last frame used it.
     in_last_frame: bool,
     /// When the last frame that used it began.
     last_used: Instant,
+}
+
+struct LevelViews {
+    render_target_view: ID3D11RenderTargetView,
+    shader_resource_view: ID3D11ShaderResourceView,
 }
 
 impl TexturePool {
@@ -1045,12 +1239,44 @@ impl TexturePool {
         size: [u32; 2],
         depth: bool,
     ) -> Result<usize> {
+        let index = self.acquire_kind(device, size, depth, 0)?;
+        // SAFETY: the view belongs to the context's device.
+        unsafe {
+            if let Some(view) = &self.textures[index].render_target_view {
+                context.ClearRenderTargetView(view, &[0.0; 4]);
+            }
+        }
+        Ok(index)
+    }
+
+    /// A texture of at least `size` that can be halved `last_level` times, with
+    /// what was in it before.
+    fn acquire_levels(
+        &mut self,
+        device: &ID3D11Device,
+        size: [u32; 2],
+        last_level: u32,
+    ) -> Result<usize> {
+        self.acquire_kind(device, size, false, last_level + 1)
+    }
+
+    /// `levels` is 0 for a texture that isn't read by its mip levels.
+    fn acquire_kind(
+        &mut self,
+        device: &ID3D11Device,
+        size: [u32; 2],
+        depth: bool,
+        levels: u32,
+    ) -> Result<usize> {
         let now = self.frame_started.context("no frame has begun")?;
         let fits = |texture: &PooledTexture| {
+            let has = texture.levels.len() as u32;
             !texture.in_use
                 && texture.size[0] >= size[0]
                 && texture.size[1] >= size[1]
                 && texture.depth_stencil_view.is_some() == depth
+                && has >= levels
+                && (has == 0) == (levels == 0)
         };
         let area = |texture: &PooledTexture| texture.size[0] * texture.size[1];
         let index = match (0..self.textures.len())
@@ -1059,9 +1285,11 @@ impl TexturePool {
         {
             Some(index) => index,
             None => {
-                let size = size.map(|side| side.max(1).next_multiple_of(POOL_GRANULARITY));
+                // Every level is exactly half of the one before.
+                let step = POOL_GRANULARITY.max(1 << levels.saturating_sub(1));
+                let size = size.map(|side| side.max(1).next_multiple_of(step));
                 self.textures
-                    .push(PooledTexture::new(device, size, depth, now)?);
+                    .push(PooledTexture::new(device, size, depth, levels, now)?);
                 self.textures.len() - 1
             }
         };
@@ -1069,11 +1297,6 @@ impl TexturePool {
         texture.in_use = true;
         texture.in_last_frame = true;
         texture.last_used = now;
-        unsafe {
-            if let Some(view) = &texture.render_target_view {
-                context.ClearRenderTargetView(view, &[0.0; 4]);
-            }
-        }
         Ok(index)
     }
 
@@ -1102,11 +1325,17 @@ impl TexturePool {
 }
 
 impl PooledTexture {
-    fn new(device: &ID3D11Device, size: [u32; 2], depth: bool, now: Instant) -> Result<Self> {
+    fn new(
+        device: &ID3D11Device,
+        size: [u32; 2],
+        depth: bool,
+        levels: u32,
+        now: Instant,
+    ) -> Result<Self> {
         let desc = D3D11_TEXTURE2D_DESC {
             Width: size[0],
             Height: size[1],
-            MipLevels: 1,
+            MipLevels: levels.max(1),
             ArraySize: 1,
             Format: RENDER_TARGET_FORMAT,
             SampleDesc: DXGI_SAMPLE_DESC {
@@ -1143,15 +1372,58 @@ impl PooledTexture {
                 )?;
             }
         }
+        let texture = texture.context("creating a layer texture")?;
+        let levels = (0..levels)
+            .map(|level| LevelViews::new(device, &texture, level))
+            .collect::<Result<_>>()?;
         Ok(Self {
-            texture: texture.context("creating a layer texture")?,
+            texture,
             render_target_view,
             shader_resource_view,
             depth_stencil_view,
+            levels,
             size,
             in_use: false,
             in_last_frame: false,
             last_used: now,
+        })
+    }
+}
+
+impl LevelViews {
+    fn new(device: &ID3D11Device, texture: &ID3D11Texture2D, level: u32) -> Result<Self> {
+        let source = D3D11_SHADER_RESOURCE_VIEW_DESC {
+            Format: RENDER_TARGET_FORMAT,
+            ViewDimension: D3D_SRV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_SHADER_RESOURCE_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_SRV {
+                    MostDetailedMip: level,
+                    MipLevels: 1,
+                },
+            },
+        };
+        let target = D3D11_RENDER_TARGET_VIEW_DESC {
+            Format: RENDER_TARGET_FORMAT,
+            ViewDimension: D3D11_RTV_DIMENSION_TEXTURE2D,
+            Anonymous: D3D11_RENDER_TARGET_VIEW_DESC_0 {
+                Texture2D: D3D11_TEX2D_RTV { MipSlice: level },
+            },
+        };
+        let mut render_target_view = None;
+        let mut shader_resource_view = None;
+        // SAFETY: the descriptions name a level of a two-dimensional texture,
+        // and the calls only write to the options passed to them.
+        unsafe {
+            device.CreateRenderTargetView(texture, Some(&target), Some(&mut render_target_view))?;
+            device.CreateShaderResourceView(
+                texture,
+                Some(&source),
+                Some(&mut shader_resource_view),
+            )?;
+        }
+        Ok(Self {
+            render_target_view: render_target_view.context("creating a level's target view")?,
+            shader_resource_view: shader_resource_view.context("creating a level's view")?,
         })
     }
 }
@@ -1178,45 +1450,51 @@ struct CompositeParams {
     has_clip: u32,
     mask_stop_count: u32,
     blend_mode: u32,
-    saturation: f32,
+    smooth: u32,
     mask_line: [f32; 4],
     mask_offsets: [f32; 4],
     mask_alphas: [f32; 4],
+    backdrop_texels: [[f32; 2]; 2],
     backdrop_origin: [f32; 2],
     backdrop_scale: [f32; 2],
-    backdrop_max: [f32; 2],
-    tone: [f32; 2],
-    tint: [f32; 4],
-    edge_scale: [f32; 2],
-    edge_max: [f32; 2],
-    refraction_thickness: f32,
-    refraction_distance: f32,
-    refraction_index: f32,
-    dispersion: f32,
-    fresnel_falloff: f32,
-    fresnel_hardness: f32,
-    fresnel_factor: f32,
+    face: [[f32; 4]; 3],
+    compression: f32,
+    blur: f32,
+    edge_blur: f32,
+    surroundings_blur: f32,
+    darken: f32,
+    lighten: f32,
+    lens_depth: f32,
+    lens_distance: f32,
+    key_direction: [f32; 2],
+    fill_direction: [f32; 2],
+    key_strength: f32,
+    fill_strength: f32,
+    rim_width: f32,
+    rim_spread: f32,
+    light: [f32; 3],
+    light_response: f32,
+    glow_strength: f32,
+    glow_width: f32,
+    outline_width: f32,
+    outline_opacity: f32,
+    outline_lit_opacity: f32,
     noise: f32,
-    glare_angle: f32,
-    glare_factor: f32,
-    glare_falloff: f32,
-    glare_hardness: f32,
-    glare_convergence: f32,
-    glare_opposite: f32,
     bleed_distance: f32,
     bleed_width: f32,
     bleed_strength: f32,
-    smooth: u32,
-    shape_count: u32,
-    shape_smoothness: f32,
+    bleed_blur: f32,
     shadow_offset: [f32; 2],
-    shadow_expand: f32,
+    shadow_blur: f32,
     shadow_opacity: f32,
     touch_position: [f32; 2],
     touch_radius: f32,
     touch_strength: f32,
-    edge_reach: f32,
-    pad: [f32; 3],
+    shape_count: u32,
+    shape_smoothness: f32,
+    pixel: f32,
+    last_level: f32,
+    pad: [f32; 2],
     shapes: [[f32; 4]; MAX_GLASS_SHAPES],
     shape_radii: [f32; MAX_GLASS_SHAPES],
 }
@@ -1290,29 +1568,10 @@ impl CompositeParams {
     }
 
     fn set_backdrop(&mut self, backdrop: &Backdrop, texture_size: [u32; 2]) {
-        let image = &backdrop.image;
         self.backdrop_origin = backdrop.origin;
-        self.backdrop_scale = [
-            1.0 / (texture_size[0] as f32 * image.downscale),
-            1.0 / (texture_size[1] as f32 * image.downscale),
-        ];
-        self.backdrop_max = [
-            (image.size[0] as f32 - 0.5) / texture_size[0] as f32,
-            (image.size[1] as f32 - 0.5) / texture_size[1] as f32,
-        ];
-        self.set_smooth(image, SMOOTH_BACKDROP);
-    }
-
-    fn set_edge(&mut self, image: &Blurred, texture_size: [u32; 2]) {
-        self.edge_scale = [
-            1.0 / (texture_size[0] as f32 * image.downscale),
-            1.0 / (texture_size[1] as f32 * image.downscale),
-        ];
-        self.edge_max = [
-            (image.size[0] as f32 - 0.5) / texture_size[0] as f32,
-            (image.size[1] as f32 - 0.5) / texture_size[1] as f32,
-        ];
-        self.set_smooth(image, SMOOTH_EDGE);
+        self.backdrop_scale = texture_size.map(|side| 1.0 / side as f32);
+        self.last_level = backdrop.last_level as f32;
+        self.backdrop_texels = backdrop.texels.map(|corner| corner.map(|side| side as f32));
     }
 
     /// Images blurred at a lower resolution are magnified through a B-spline.
@@ -1323,45 +1582,48 @@ impl CompositeParams {
     }
 
     fn set_material(&mut self, backdrop: &PaintBackdrop) {
-        self.saturation = backdrop.saturation;
-        self.tone = [backdrop.black, backdrop.white];
-        let tint = Rgba::from(backdrop.tint);
-        self.tint = [tint.r, tint.g, tint.b, tint.a];
-        // Where `(1 - x * falloff + hardness)^5` reaches zero.
-        let light_reach = |falloff: f32, hardness: f32| (1.0 + hardness) / falloff.max(1e-6);
-        let mut reach = 0.0_f32;
+        self.face = face_matrix(backdrop);
+        self.compression = backdrop.compression;
+        self.blur = backdrop.blur.0;
+        self.edge_blur = backdrop.edge_blur.0;
+        // The transform scales alike along both axes.
+        self.pixel = 1.0 / self.matrix[0].hypot(self.matrix[2]).max(1e-3);
+        if let Some(surroundings) = backdrop.surroundings {
+            self.surroundings_blur = surroundings.blur.0;
+            self.darken = surroundings.darken;
+            self.lighten = surroundings.lighten;
+        }
         if let Some(refraction) = backdrop.refraction {
-            self.refraction_thickness = refraction.thickness.0;
-            self.refraction_distance = refraction.distance.0;
-            self.refraction_index = 1.0 / refraction.index.max(1.0);
-            self.dispersion = refraction.dispersion;
-            reach = reach.max(refraction.thickness.0);
+            self.lens_depth = refraction.depth.0;
+            self.lens_distance = refraction.distance.0;
         }
-        if let Some(fresnel) = backdrop.fresnel {
-            self.fresnel_falloff = fresnel.falloff;
-            self.fresnel_hardness = fresnel.hardness;
-            self.fresnel_factor = fresnel.factor;
-            reach = reach.max(light_reach(fresnel.falloff, fresnel.hardness));
+        if let Some(rim) = backdrop.rim {
+            let direction = |angle: Radians| [angle.0.sin(), -angle.0.cos()];
+            self.key_direction = direction(rim.key_angle);
+            self.fill_direction = direction(rim.fill_angle);
+            self.key_strength = rim.key;
+            self.fill_strength = rim.fill;
+            self.rim_width = rim.width.0;
+            self.rim_spread = rim.spread;
+            self.glow_strength = rim.glow;
+            self.glow_width = rim.glow_width.0;
+            self.light = [rim.saturation, rim.gain, rim.lift];
+            self.light_response = rim.response;
         }
-        if let Some(glare) = backdrop.glare {
-            self.glare_angle = glare.angle.0;
-            self.glare_factor = glare.factor;
-            self.glare_falloff = glare.falloff;
-            self.glare_hardness = glare.hardness;
-            self.glare_convergence = glare.convergence;
-            self.glare_opposite = glare.opposite;
-            reach = reach.max(light_reach(glare.falloff, glare.hardness));
+        if let Some(outline) = backdrop.outline {
+            self.outline_width = outline.width.0;
+            self.outline_opacity = outline.opacity;
+            self.outline_lit_opacity = outline.lit_opacity;
         }
         if let Some(bleed) = backdrop.bleed {
             self.bleed_distance = bleed.distance.0;
             self.bleed_width = bleed.width.0;
             self.bleed_strength = bleed.strength;
-            reach = reach.max(bleed.width.0);
+            self.bleed_blur = bleed.blur.0;
         }
-        self.edge_reach = reach;
         if let Some(shadow) = backdrop.shadow {
             self.shadow_offset = [shadow.offset.x.0, shadow.offset.y.0];
-            self.shadow_expand = shadow.expand.0;
+            self.shadow_blur = shadow.blur.0.max(1e-2);
             self.shadow_opacity = shadow.opacity;
         }
         if let Some(touch) = backdrop.touch {
@@ -1381,6 +1643,28 @@ impl CompositeParams {
     }
 }
 
+/// Saturation, `black..white` and tint as rows of a 3x4 matrix.
+fn face_matrix(backdrop: &PaintBackdrop) -> [[f32; 4]; 3] {
+    // Rec. 709, as in shaders.hlsl.
+    const LUMINANCE: [f32; 3] = [0.2126, 0.7152, 0.0722];
+    let tint = Rgba::from(backdrop.tint);
+    let kept = 1.0 - tint.a;
+    let range = (backdrop.white - backdrop.black) * kept;
+    let mut rows = [[0.0; 4]; 3];
+    for (channel, row) in rows.iter_mut().enumerate() {
+        for (source, luminance) in LUMINANCE.into_iter().enumerate() {
+            let own = if source == channel {
+                backdrop.saturation
+            } else {
+                0.0
+            };
+            row[source] = range * (luminance * (1.0 - backdrop.saturation) + own);
+        }
+        row[3] = backdrop.black * kept + [tint.r, tint.g, tint.b][channel] * tint.a;
+    }
+    rows
+}
+
 /// Mirrors `BlurParams` in shaders.hlsl.
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -1391,8 +1675,9 @@ struct BlurParams {
     center_weight: f32,
     tap_count: u32,
     source_max: [f32; 2],
+    source_min: [f32; 2],
     mode: u32,
-    pad: [f32; 3],
+    level: f32,
 }
 
 impl BlurParams {
