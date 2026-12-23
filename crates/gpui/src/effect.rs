@@ -5,6 +5,7 @@
 
 use std::{
     collections::HashMap,
+    f32::consts::FRAC_PI_2,
     hash::{DefaultHasher, Hash, Hasher},
     rc::Rc,
     sync::{
@@ -17,8 +18,8 @@ use std::{
 use crate::{
     AbsoluteLength, AnyElement, App, Bounds, ContentMask, Corners, DefiniteLength, DrawOrder,
     Element, ElementId, EntityId, GlobalElementId, Hsla, InspectorElementId, IntoElement, LayoutId,
-    Pixels, Point, Radians, ScaledPixels, SharedString, TransformationMatrix, Window, point,
-    relative, size,
+    Pixels, Point, Radians, ScaledPixels, SharedString, Size, TransformationMatrix, Window, point,
+    px, relative, size,
 };
 
 /// The most stops a [`LinearMask`] has.
@@ -230,6 +231,14 @@ impl Effect {
                         depth: refraction.depth.min(half).scale(scale_factor),
                         distance: refraction.distance.min(half).scale(scale_factor),
                     }),
+                    mirror: backdrop.mirror.map(|mirror| PaintMirror {
+                        width: mirror.width.min(half / 2.0).scale(scale_factor),
+                        depth: mirror.depth.min(half).scale(scale_factor),
+                        distance: mirror.distance.min(half).scale(scale_factor),
+                    }),
+                    trail: backdrop
+                        .trail
+                        .map(|trail| trail.to_paint(bounds, backdrop.corner_radii, scale_factor)),
                     rim: backdrop.rim.map(|rim| PaintRim {
                         key_angle: rim.key_angle,
                         key: rim.key,
@@ -368,7 +377,7 @@ pub struct Glow {
 /// subtree. Its corners are continuous: their curvature sets in gradually.
 /// Steps run in this order: refraction, blur, `compression`, saturation,
 /// `black..white`, tint, surroundings, bleeding in from outside, the light on
-/// the rim, touch light, noise.
+/// the rim, that of the trail, touch light, noise.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Backdrop {
     /// Standard deviation of the blur.
@@ -399,6 +408,8 @@ pub struct Backdrop {
     pub shapes: Option<GlassShapes>,
     /// Bending near the edge.
     pub refraction: Option<Refraction>,
+    /// A narrow mirror image right at the edge.
+    pub mirror: Option<Mirror>,
     /// Light on the edge.
     pub rim: Option<Rim>,
     /// A dark line around the edge.
@@ -409,6 +420,9 @@ pub struct Backdrop {
     pub shadow: Option<BackdropShadow>,
     /// Light spreading from a point, as when the glass is pressed.
     pub touch: Option<Touch>,
+    /// A line of light along the upper edge that shines into the glass; ignored
+    /// with `shapes`.
+    pub trail: Option<LightTrail>,
     /// Measures how light what is behind is; see [`BackdropProbe`].
     pub probe: Option<ProbeId>,
     /// Amplitude of a fixed per-pixel noise, in color units: 0.004 is one
@@ -430,11 +444,13 @@ impl Default for Backdrop {
             corner_radii: Corners::default(),
             shapes: None,
             refraction: None,
+            mirror: None,
             rim: None,
             outline: None,
             bleed: None,
             shadow: None,
             touch: None,
+            trail: None,
             probe: None,
             noise: 0.0,
         }
@@ -457,12 +473,27 @@ pub struct Surroundings {
 /// Refraction through a bevel shaped like a quarter circle: at `x` of its
 /// `depth` in from the edge, what is behind is read `1 - sqrt((2 - x) * x)`
 /// times `distance` further inside. Both are at most half the glass's smaller
-/// side.
+/// side. With a `distance` over a quarter of `depth`, what is behind the bevel
+/// is visibly drawn out; [`Mirror`] is for a strong effect right at the edge.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Refraction {
     /// Width of the bevel.
     pub depth: Pixels,
     /// The displacement at the very edge.
+    pub distance: Pixels,
+}
+
+/// A strip along the edge that shows a compressed mirror image of what is
+/// further inside, as the steepest part of a bevel does. It is read as with a
+/// [`Refraction`] of this `depth` and `distance`, and fades into the rest over
+/// the inner part of `width`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Mirror {
+    #[expect(missing_docs)]
+    pub width: Pixels,
+    #[expect(missing_docs)]
+    pub depth: Pixels,
+    #[expect(missing_docs)]
     pub distance: Pixels,
 }
 
@@ -547,6 +578,93 @@ pub struct Touch {
     pub radius: Pixels,
     #[expect(missing_docs)]
     pub strength: f32,
+}
+
+/// A line of light that runs along the inside of the upper edge, from the lower
+/// end of its left corner to that of its right one, up to a bright head. It
+/// throws a halo around itself and a wide glow into the glass, under what the
+/// subtree draws.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LightTrail {
+    /// How far along its way the head is, from 0 to 1.
+    pub at: f32,
+    /// How much of its way the head covers in a second. While it is not zero
+    /// the window presents frames for it without the view redrawing.
+    pub rate: f32,
+    #[expect(missing_docs)]
+    pub color: Hsla,
+    /// What the line turns into over the last `fade` before the head.
+    pub tip: Hsla,
+    #[expect(missing_docs)]
+    pub fade: Pixels,
+    /// The rest of the way.
+    pub groove: Hsla,
+    /// Of all of it.
+    pub opacity: f32,
+    /// Width of the line.
+    pub width: Pixels,
+    /// Radius of the head, which is white.
+    pub head: Pixels,
+    /// Standard deviation of the halo.
+    pub halo: Pixels,
+    #[expect(missing_docs)]
+    pub halo_opacity: f32,
+    /// How far around the head the glow reaches in the glass.
+    pub reach: Size<Pixels>,
+    #[expect(missing_docs)]
+    pub glow: f32,
+    /// How much the glow adds to what is dark.
+    pub lift: f32,
+    /// How bright it makes anything at most, for text on the glass to stay
+    /// readable.
+    pub ceiling: f32,
+    /// How much it colors what is light.
+    pub shade: f32,
+    /// A point of the way that is marked with a dot.
+    pub mark: Option<f32>,
+}
+
+impl LightTrail {
+    /// How far inside the edge the middle of a line of this `width` runs.
+    pub fn inset(width: Pixels) -> Pixels {
+        width / 2.0 + px(0.25)
+    }
+
+    fn to_paint(
+        self,
+        bounds: Bounds<Pixels>,
+        radii: Corners<Pixels>,
+        scale_factor: f32,
+    ) -> PaintLightTrail {
+        let radii = radii.clamp_radii_for_quad_size(bounds.size);
+        let inset = Self::inset(self.width);
+        let quarter = |radius: Pixels| (radius - inset).max(Pixels::ZERO) * FRAC_PI_2;
+        let length = quarter(radii.top_left)
+            + quarter(radii.top_right)
+            + (bounds.size.width - radii.top_left - radii.top_right);
+        PaintLightTrail {
+            along: (length * self.at.clamp(0.0, 1.0)).scale(scale_factor),
+            speed: (length * self.rate).scale(scale_factor),
+            length: length.scale(scale_factor),
+            inset: inset.scale(scale_factor),
+            color: self.color,
+            tip: self.tip,
+            fade: self.fade.scale(scale_factor),
+            groove: self.groove,
+            opacity: self.opacity,
+            width: self.width.scale(scale_factor),
+            head: self.head.scale(scale_factor),
+            halo: self.halo.scale(scale_factor),
+            halo_opacity: self.halo_opacity,
+            reach: self.reach.scale(scale_factor),
+            glow: self.glow,
+            lift: self.lift,
+            ceiling: self.ceiling,
+            shade: self.shade,
+            mark: self.mark.map(|at| (length * at).scale(scale_factor)),
+            painted_at: Duration::ZERO,
+        }
+    }
 }
 
 /// The most pieces in a [`GlassShapes`].
@@ -746,6 +864,10 @@ pub struct PaintEffect {
 }
 
 impl PaintEffect {
+    pub(crate) fn trail(&self) -> Option<&PaintLightTrail> {
+        self.backdrop.as_ref()?.trail.as_ref()
+    }
+
     /// Whether the layer is composited with what is behind it, rather than
     /// drawn over it.
     pub fn reads_backdrop(&self) -> bool {
@@ -815,11 +937,13 @@ pub struct PaintBackdrop {
     pub corner_radii: Corners<ScaledPixels>,
     pub shapes: Option<PaintGlassShapes>,
     pub refraction: Option<PaintRefraction>,
+    pub mirror: Option<PaintMirror>,
     pub rim: Option<PaintRim>,
     pub outline: Option<PaintOutline>,
     pub bleed: Option<PaintBleed>,
     pub shadow: Option<PaintBackdropShadow>,
     pub touch: Option<PaintTouch>,
+    pub trail: Option<PaintLightTrail>,
     pub probe: Option<ProbeId>,
     pub noise: f32,
 }
@@ -851,15 +975,19 @@ impl PaintBackdrop {
         )
     }
 
-    /// How far outside the bounds the shadow and the outline reach.
-    pub fn shadow_spread(&self) -> ScaledPixels {
+    /// How far outside the bounds the shadow, the outline and the trail's halo
+    /// reach.
+    pub fn outer_spread(&self) -> ScaledPixels {
         let shadow = self.shadow.map_or(0.0, |shadow| {
             // The shader's Gaussian ends two times the square root of two
             // deviations out.
             shadow.offset.x.0.abs().max(shadow.offset.y.0.abs()) + shadow.blur.0 * 2.83
         });
         let outline = self.outline.map_or(0.0, |outline| outline.width.0 + 1.0);
-        ScaledPixels(shadow.max(outline).ceil())
+        let trail = self
+            .trail
+            .map_or(0.0, |trail| trail.head.0 + trail.halo.0 * 9.0);
+        ScaledPixels(shadow.max(outline).max(trail).ceil())
     }
 }
 
@@ -888,6 +1016,62 @@ pub struct PaintGlassShapes {
 pub struct PaintRefraction {
     pub depth: ScaledPixels,
     pub distance: ScaledPixels,
+}
+
+/// A [`Mirror`] in device pixels.
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs)]
+pub struct PaintMirror {
+    pub width: ScaledPixels,
+    pub depth: ScaledPixels,
+    pub distance: ScaledPixels,
+}
+
+/// A [`LightTrail`] in device pixels, for the frame being presented.
+#[derive(Clone, Copy, Debug)]
+#[expect(missing_docs)]
+pub struct PaintLightTrail {
+    /// How far along its way the head is.
+    pub along: ScaledPixels,
+    /// The whole way.
+    pub length: ScaledPixels,
+    pub inset: ScaledPixels,
+    pub color: Hsla,
+    pub tip: Hsla,
+    pub fade: ScaledPixels,
+    pub groove: Hsla,
+    pub opacity: f32,
+    pub width: ScaledPixels,
+    pub head: ScaledPixels,
+    pub halo: ScaledPixels,
+    pub halo_opacity: f32,
+    pub reach: Size<ScaledPixels>,
+    pub glow: f32,
+    pub lift: f32,
+    pub ceiling: f32,
+    pub shade: f32,
+    pub mark: Option<ScaledPixels>,
+    /// In a second.
+    pub(crate) speed: ScaledPixels,
+    /// When `along` was current, on the window's animation clock.
+    pub(crate) painted_at: Duration,
+}
+
+impl PaintLightTrail {
+    /// How far the head may move between two frames: less can't be seen.
+    const STEP: f32 = 0.2;
+
+    pub(crate) fn frame_interval(&self) -> Option<Duration> {
+        (self.speed.0 > 0.0 && self.along < self.length)
+            .then(|| Duration::from_secs_f32((Self::STEP / self.speed.0).min(1.0)))
+    }
+
+    pub(crate) fn advance(&mut self, elapsed: Duration) {
+        let since_paint = elapsed.saturating_sub(self.painted_at).as_secs_f32();
+        let along = self.along.0 + self.speed.0 * since_paint;
+        self.along = ScaledPixels(along.min(self.length.0));
+        self.painted_at = elapsed;
+    }
 }
 
 /// A [`Rim`] in device pixels.

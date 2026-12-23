@@ -1521,6 +1521,8 @@ pub struct Window {
     /// The rendered scene's [`Scene::animation_frame_interval`]. While it is
     /// `Some`, the scene must keep being presented even when nothing is redrawn.
     scene_animation_interval: Rc<Cell<Option<Duration>>>,
+    /// When the frame being drawn began, on the synced animation clock.
+    animation_time: Duration,
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     input_rate_tracker: Rc<RefCell<InputRateTracker>>,
@@ -2736,6 +2738,7 @@ impl Window {
             hovered,
             needs_present,
             scene_animation_interval,
+            animation_time: Duration::ZERO,
             input_rate_tracker,
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
@@ -4135,6 +4138,7 @@ impl Window {
             self.refresh();
         }
         self.can_use_subpixel_rendering = can_use_subpixel_rendering(self.platform_window.as_ref());
+        self.animation_time = cx.background_executor().now() - cx.synced_animation_epoch;
         self.invalidate_entities();
         cx.clear_accessed_entities();
         debug_assert!(self.rendered_entity_stack.is_empty());

@@ -3,10 +3,10 @@ use std::{cell::RefCell, rc::Rc, sync::Arc, time::Instant};
 use anyhow::Result;
 use gpui::{
     AnyElement, Backdrop, BackdropProbe, BgraImage, Bounds, Context, Corners, CustomShader,
-    DevicePixels, Effect, GlassShape, GlassShapes, HeadlessAppContext, IntoElement,
-    ParentElement as _, PlatformAtlas, PlatformHeadlessRenderer, Refraction, Render, ScaledPixels,
-    Scene, ShaderUniforms, Size, Styled as _, Surroundings, Window, WindowHandle, black, blue,
-    canvas, div, hsla, point, px, red, size, white, with_effect,
+    DevicePixels, Effect, GlassShape, GlassShapes, HeadlessAppContext, IntoElement, LightTrail,
+    Mirror, ParentElement as _, PlatformAtlas, PlatformHeadlessRenderer, Refraction, Render,
+    ScaledPixels, Scene, ShaderUniforms, Size, Styled as _, Surroundings, Window, WindowHandle,
+    black, blue, canvas, div, hsla, point, px, red, size, white, with_effect,
 };
 
 use super::{
@@ -395,6 +395,75 @@ fn glass_edge_shows_what_is_further_inside() {
     assert_eq!(pixel(&image, 50., 79.), RED);
     assert_eq!(pixel(&image, 50., 71.), BLUE);
     assert_eq!(pixel(&image, 50., 85.), BLUE);
+}
+
+#[test]
+fn only_a_strip_at_the_edge_mirrors_what_is_inside() {
+    let image = Stage::new().draw(|| {
+        let glass = Effect::new().backdrop(Backdrop {
+            blur: px(0.3),
+            mirror: Some(Mirror {
+                width: px(6.),
+                depth: px(16.),
+                distance: px(32.),
+            }),
+            ..Backdrop::default()
+        });
+        let band = div().absolute().left_0().top(px(18.)).w_full().h(px(12.));
+        div()
+            .size_full()
+            .bg(red())
+            .child(band.bg(blue()))
+            .child(with_effect(div().absolute().inset_0(), glass))
+            .into_any_element()
+    });
+    assert_eq!(pixel(&image, 50., 1.), BLUE);
+    for y in 7..17 {
+        assert_eq!(pixel(&image, 50., y as f32), RED, "{y}");
+    }
+    assert_eq!(pixel(&image, 50., 25.), BLUE);
+}
+
+#[test]
+fn a_trail_lights_the_glass_under_what_is_drawn_on_it() {
+    let image = Stage::new().draw(|| {
+        let glass = Effect::new().backdrop(Backdrop {
+            trail: Some(LightTrail {
+                at: 0.5,
+                rate: 0.,
+                color: blue(),
+                tip: white(),
+                fade: px(10.),
+                groove: gpui::transparent_black(),
+                opacity: 1.,
+                width: px(2.),
+                head: px(3.),
+                halo: px(1.),
+                halo_opacity: 0.2,
+                reach: size(px(40.), px(40.)),
+                glow: 0.5,
+                lift: 1.,
+                ceiling: 1.,
+                shade: 0.,
+                mark: None,
+            }),
+            ..Backdrop::default()
+        });
+        let pane = div().absolute().left_0().top(px(20.)).w_full().h(px(60.));
+        let label = div().absolute().left(px(60.)).top(px(5.)).size(px(10.));
+        div()
+            .size_full()
+            .bg(black())
+            .child(with_effect(pane.child(label.bg(red())), glass))
+            .into_any_element()
+    });
+    let blueness = |x, y| pixel(&image, x, y)[2];
+    assert_eq!(pixel(&image, 50., 21.), [255; 3]);
+    assert_eq!(pixel(&image, 20., 21.), BLUE);
+    assert!(blueness(50., 28.) > blueness(50., 40.) && blueness(50., 40.) > 0);
+    assert!(blueness(50., 28.) > 2 * blueness(20., 28.) && blueness(20., 28.) > 0);
+    assert_eq!(blueness(50., 75.), 0);
+    assert_eq!(pixel(&image, 65., 30.), RED);
 }
 
 #[test]

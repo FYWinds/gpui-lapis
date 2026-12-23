@@ -9,6 +9,7 @@
 
 use std::{
     collections::{HashMap, VecDeque},
+    f32::consts::FRAC_PI_2,
     ops::Range,
     slice,
     sync::{Arc, LazyLock, Mutex, OnceLock},
@@ -17,8 +18,9 @@ use std::{
 
 use anyhow::{Context as _, Result};
 use gpui::{
-    BlendMode, Bounds, CustomShader, EffectContent, EffectLayer, MAX_GLASS_SHAPES, PaintBackdrop,
-    PaintShader, ProbeId, Radians, Rgba, ScaledPixels, Scene, quad_depth_scale,
+    BlendMode, Bounds, CustomShader, EffectContent, EffectLayer, Hsla, MAX_GLASS_SHAPES,
+    PaintBackdrop, PaintLightTrail, PaintShader, ProbeId, Radians, Rgba, ScaledPixels, Scene,
+    quad_depth_scale,
 };
 use windows::{
     Win32::Graphics::{
@@ -628,8 +630,8 @@ impl D3D11Renderer {
                     let pool = &self.effects.pool;
                     let mut params = CompositeParams::new(layer, content);
                     params.mode = COMPOSITE_BACKDROP;
-                    // The shadow is drawn around the bounds.
-                    params.rect = rect(effect.bounds.dilate(backdrop.shadow_spread()));
+                    // The shadow and the light are drawn around the bounds.
+                    params.rect = rect(effect.bounds.dilate(backdrop.outer_spread()));
                     params.set_clip(effect.bounds, backdrop.corner_radii);
                     params.set_material(&backdrop);
                     params.set_backdrop(&copy, pool.size(copy.texture));
@@ -1466,6 +1468,10 @@ struct CompositeParams {
     lighten: f32,
     lens_depth: f32,
     lens_distance: f32,
+    mirror_width: f32,
+    mirror_depth: f32,
+    mirror_distance: f32,
+    mirror_pad: f32,
     key_direction: [f32; 2],
     fill_direction: [f32; 2],
     key_strength: f32,
@@ -1495,6 +1501,25 @@ struct CompositeParams {
     pixel: f32,
     last_level: f32,
     pad: [f32; 2],
+    trail_color: [f32; 4],
+    trail_tip: [f32; 4],
+    trail_groove: [f32; 4],
+    trail_along: f32,
+    trail_length: f32,
+    trail_inset: f32,
+    trail_half_width: f32,
+    trail_head: [f32; 2],
+    trail_reach: [f32; 2],
+    trail_head_radius: f32,
+    trail_fade: f32,
+    trail_halo: f32,
+    trail_halo_opacity: f32,
+    trail_glow: f32,
+    trail_lift: f32,
+    trail_shade: f32,
+    trail_mark: f32,
+    trail_ceiling: f32,
+    trail_pad: [f32; 3],
     shapes: [[f32; 4]; MAX_GLASS_SHAPES],
     shape_radii: [f32; MAX_GLASS_SHAPES],
 }
@@ -1597,6 +1622,11 @@ impl CompositeParams {
             self.lens_depth = refraction.depth.0;
             self.lens_distance = refraction.distance.0;
         }
+        if let Some(mirror) = backdrop.mirror {
+            self.mirror_width = mirror.width.0;
+            self.mirror_depth = mirror.depth.0.max(1e-3);
+            self.mirror_distance = mirror.distance.0;
+        }
         if let Some(rim) = backdrop.rim {
             let direction = |angle: Radians| [angle.0.sin(), -angle.0.cos()];
             self.key_direction = direction(rim.key_angle);
@@ -1631,6 +1661,9 @@ impl CompositeParams {
             self.touch_radius = touch.radius.0;
             self.touch_strength = touch.strength;
         }
+        if let (Some(trail), None) = (backdrop.trail, backdrop.shapes) {
+            self.set_trail(&trail);
+        }
         if let Some(shapes) = backdrop.shapes {
             self.shape_count = shapes.count as u32;
             self.shape_smoothness = shapes.smoothness.0;
@@ -1641,6 +1674,59 @@ impl CompositeParams {
         }
         self.noise = backdrop.noise;
     }
+
+    /// The clip has to be set.
+    fn set_trail(&mut self, trail: &PaintLightTrail) {
+        self.trail_color = rgba(trail.color.opacity(trail.opacity));
+        self.trail_tip = rgba(trail.tip);
+        self.trail_groove = rgba(trail.groove);
+        self.trail_along = trail.along.0;
+        self.trail_length = trail.length.0;
+        self.trail_inset = trail.inset.0;
+        self.trail_half_width = trail.width.0 / 2.0;
+        self.trail_head = self.trail_point(trail);
+        self.trail_reach = [trail.reach.width.0.max(1.0), trail.reach.height.0.max(1.0)];
+        self.trail_head_radius = trail.head.0;
+        self.trail_fade = trail.fade.0;
+        self.trail_halo = trail.halo.0;
+        self.trail_halo_opacity = trail.halo_opacity;
+        self.trail_glow = trail.glow;
+        self.trail_lift = trail.lift;
+        self.trail_ceiling = trail.ceiling.max(1e-3);
+        self.trail_shade = trail.shade;
+        self.trail_mark = trail.mark.map_or(-1.0, |mark| mark.0);
+    }
+
+    /// Where the head of `trail` is, in the layer's coordinates.
+    fn trail_point(&self, trail: &PaintLightTrail) -> [f32; 2] {
+        let [left, top, width, _] = self.clip_bounds;
+        let [first, second, ..] = self.clip_radii;
+        let from_second = trail.length.0 - trail.along.0;
+        let (radius, from_end) = if trail.along.0 < from_second {
+            (first, trail.along.0)
+        } else {
+            (second, from_second)
+        };
+        let arc = (radius - trail.inset.0).max(0.0);
+        // From the nearer end of the bounds, inwards and down.
+        let (x, y) = if from_end < arc * FRAC_PI_2 {
+            let angle = from_end / arc;
+            (radius - arc * angle.cos(), radius - arc * angle.sin())
+        } else {
+            (radius + from_end - arc * FRAC_PI_2, trail.inset.0)
+        };
+        let x = if trail.along.0 < from_second {
+            x
+        } else {
+            width - x
+        };
+        [left + x, top + y]
+    }
+}
+
+fn rgba(color: Hsla) -> [f32; 4] {
+    let Rgba { r, g, b, a } = color.into();
+    [r, g, b, a]
 }
 
 /// Saturation, `black..white` and tint as rows of a 3x4 matrix.

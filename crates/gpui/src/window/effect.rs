@@ -32,6 +32,9 @@ impl Window {
         }
         let mut effect = self.resolve_effect(bounds, effect, self.content_mask());
         effect.opacity *= self.element_opacity;
+        if let Some(trail) = effect.backdrop.as_mut().and_then(|it| it.trail.as_mut()) {
+            trail.painted_at = self.animation_time;
+        }
         let mask = self.layer_content_mask(&effect);
         self.next_frame.scene.push_effect(effect);
         self.content_mask_stack.push(mask);
@@ -160,12 +163,12 @@ impl Window {
 
 #[cfg(test)]
 mod tests {
-    use std::rc::Rc;
+    use std::{rc::Rc, time::Duration};
 
     use crate::{
-        AppContext as _, BackdropProbe, Context, Effect, Entity, IntoElement, ParentElement as _,
-        Render, RequestFrameOptions, StyleRefinement, Styled as _, TestAppContext, Window,
-        WindowHandle, div, px, red, size, with_effect,
+        AppContext as _, Backdrop, BackdropProbe, Context, Effect, Entity, IntoElement, LightTrail,
+        ParentElement as _, Render, RequestFrameOptions, StyleRefinement, Styled as _,
+        TestAppContext, Window, WindowHandle, blue, div, px, red, size, white, with_effect,
     };
 
     /// Counts how often it is rendered. Holds a quad far to the right.
@@ -264,6 +267,54 @@ mod tests {
                 assert_eq!(content.scene.quads[0].background, red().into());
             })
             .unwrap();
+    }
+
+    #[gpui::test]
+    fn a_trail_of_light_goes_on_without_a_redraw(cx: &mut TestAppContext) {
+        let with_rate = |rate| {
+            Effect::new().backdrop(Backdrop {
+                trail: Some(LightTrail {
+                    at: 0.25,
+                    rate,
+                    color: blue(),
+                    tip: white(),
+                    fade: px(40.),
+                    groove: white().opacity(0.1),
+                    opacity: 1.,
+                    width: px(2.),
+                    head: px(2.),
+                    halo: px(2.),
+                    halo_opacity: 0.2,
+                    reach: size(px(60.), px(40.)),
+                    glow: 0.5,
+                    lift: 1.,
+                    ceiling: 1.,
+                    shade: 0.,
+                    mark: None,
+                }),
+                ..Backdrop::default()
+            })
+        };
+        let window = open(cx, with_rate(0.01));
+        let after = |cx: &mut TestAppContext, rate, seconds| {
+            let renders = draw(cx, window, with_rate(rate)).1;
+            cx.executor().advance_clock(Duration::from_secs(seconds));
+            cx.update_window(window.into(), |_, window, cx| {
+                window.advance_scene_animations(cx);
+                let scene = &window.rendered_frame.scene;
+                let trail = scene.effect_contents()[0].effect.trail().unwrap();
+                (
+                    trail.along.0 / trail.length.0,
+                    scene.animation_frame_interval(),
+                )
+            })
+            .map(|(at, interval)| ((at * 1000.).round(), interval.is_some(), renders))
+            .unwrap()
+        };
+        let (at, moves, renders) = after(cx, 0.01, 10);
+        assert_eq!((at, moves), (350., true));
+        assert_eq!(after(cx, 0.01, 100), (1000., false, renders));
+        assert_eq!(after(cx, 0., 10), (250., false, renders));
     }
 
     #[gpui::test]

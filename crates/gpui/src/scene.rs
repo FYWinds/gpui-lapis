@@ -161,15 +161,15 @@ impl Scene {
         if shaders_animate {
             return Some(Duration::ZERO);
         }
-        self.animations
-            .iter()
-            .map(|animation| {
-                animation
-                    .transformation
-                    .min_frame_interval()
-                    .unwrap_or_default()
-            })
-            .min()
+        let sprites = self.animations.iter().map(|animation| {
+            animation
+                .transformation
+                .min_frame_interval()
+                .unwrap_or_default()
+        });
+        let trails = (self.effect_contents.iter())
+            .filter_map(|content| content.effect.trail()?.frame_interval());
+        sprites.chain(trails).min()
     }
 
     /// Moves every animated sprite to its pose at `elapsed` time on the app's
@@ -182,6 +182,15 @@ impl Scene {
             let pose = animation.transformation.at(elapsed);
             sprite.transformation = pose.into_matrix(animation.center, animation.scale_factor);
             sprite.color = animation.base_color.opacity(pose.alpha_factor());
+        }
+        for content in &mut self.effect_contents {
+            let trail = content.effect.trail();
+            if trail.is_some_and(|trail| trail.frame_interval().is_some())
+                && let Some(backdrop) = &mut Rc::make_mut(&mut content.effect).backdrop
+                && let Some(trail) = &mut backdrop.trail
+            {
+                trail.advance(elapsed);
+            }
         }
         let contents = self.effect_contents.iter_mut();
         for shader in self

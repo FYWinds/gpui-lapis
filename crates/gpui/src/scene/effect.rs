@@ -109,7 +109,7 @@ fn layer_bounds(content: &mut EffectContent) -> Option<Bounds<ScaledPixels>> {
     }
     let mut covered = effect.transform.transform_bounds(covered);
     if let Some(backdrop) = effect.backdrop {
-        covered = covered.dilate(backdrop.read_spread().max(backdrop.shadow_spread()));
+        covered = covered.dilate(backdrop.read_spread().max(backdrop.outer_spread()));
     }
     let covered = covered.intersect(&effect.content_mask.bounds);
     (!covered.is_empty()).then_some(covered)

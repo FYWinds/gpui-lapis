@@ -1521,6 +1521,12 @@ cbuffer CompositeParams: register(b2) {
     float composite_lighten;
     float composite_lens_depth;
     float composite_lens_distance;
+    // The strip along the edge with a mirror image: its width, and the lens
+    // that makes it.
+    float composite_mirror_width;
+    float composite_mirror_depth;
+    float composite_mirror_distance;
+    float composite_mirror_pad;
     // Unit vectors towards the key and the fill light.
     float2 composite_key_direction;
     float2 composite_fill_direction;
@@ -1554,6 +1560,32 @@ cbuffer CompositeParams: register(b2) {
     // The backdrop's last level.
     float composite_last_level;
     float2 composite_pad;
+    // The line of light along the upper edge: its color and opacity, its color
+    // at the head, and that of the rest of the way.
+    float4 composite_trail_color;
+    float4 composite_trail_tip;
+    float4 composite_trail_groove;
+    // How far the light has got, how long the whole way is, how far inside the
+    // edge it runs, and half its width.
+    float composite_trail_along;
+    float composite_trail_length;
+    float composite_trail_inset;
+    float composite_trail_half_width;
+    // Where the head is, and how far its glow reaches into the glass.
+    float2 composite_trail_head;
+    float2 composite_trail_reach;
+    float composite_trail_head_radius;
+    float composite_trail_fade;
+    float composite_trail_halo;
+    float composite_trail_halo_opacity;
+    float composite_trail_glow;
+    float composite_trail_lift;
+    float composite_trail_shade;
+    // A point on the way that is marked.
+    float composite_trail_mark;
+    // The glow does not lift anything above this.
+    float composite_trail_ceiling;
+    float3 composite_trail_pad;
     // Each piece's origin and size, in the layer's coordinates.
     float4 composite_shapes[MAX_GLASS_SHAPES];
     float4 composite_shape_radii[MAX_GLASS_SHAPES / 4u];
@@ -1824,14 +1856,124 @@ float3 glass_face(float3 behind, float surroundings) {
     return 1.0 - (1.0 - color) * (1.0 - composite_lighten * (1.0 - surroundings));
 }
 
+// The height of a bevel shaped like a quarter circle at `x` of its depth.
+float bevel_height(float x) {
+    return sqrt((2.0 - x) * x);
+}
+
 // How much of a light the edge catches that faces it by `facing`, a cosine.
 float light_facing(float facing) {
     return saturate((facing - composite_rim_spread) / max(1.0 - composite_rim_spread, 1e-3));
 }
 
+// Where a point is in relation to the line of light along the upper edge.
+struct TrailPlace {
+    // How far along the line the nearest point of it is; beyond the ends it
+    // goes on straight.
+    float along;
+    // How far the point is from the line.
+    float across;
+};
+
+// The line begins at the lower end of the upper left corner and ends at that
+// of the right one, with corners as arcs for the length.
+TrailPlace trail_place(float2 local, Edge edge) {
+    float2 size = composite_clip_bounds.zw;
+    float2 p = local - composite_clip_bounds.xy;
+    bool is_left = p.x < 0.5 * size.x;
+    float radius = is_left ? composite_clip_radii.x : composite_clip_radii.y;
+    float arc = max(radius - composite_trail_inset, 1e-2);
+    // From the center of the nearer corner, with x growing inwards.
+    float2 v = float2((is_left ? p.x : size.x - p.x) - radius, p.y - radius);
+    float on_edge = abs(edge.distance + composite_trail_inset);
+    bool faces_up = edge.normal.y < -1e-3;
+
+    TrailPlace place;
+    float from_end;
+    if (v.x >= 0.0) {
+        from_end = 0.5 * M_PI_F * arc + v.x;
+        place.across = faces_up ? on_edge : abs(p.y - composite_trail_inset);
+    } else if (v.y >= 0.0) {
+        from_end = -v.y;
+        place.across = abs(v.x + arc);
+    } else {
+        from_end = arc * atan2(-v.y, -v.x);
+        place.across = faces_up ? on_edge : abs(length(v) - arc);
+    }
+    place.along = is_left ? from_end : composite_trail_length - from_end;
+    return place;
+}
+
+float gaussian(float distance, float deviation) {
+    float t = distance / max(deviation, 1e-3);
+    return exp(-0.5 * t * t);
+}
+
+// How close to the head a point of the line is: 0 where it has its own color,
+// 1 at the head.
+float trail_late(TrailPlace place) {
+    return smoothstep(0.0, 1.0,
+        1.0 - (composite_trail_along - place.along) / max(composite_trail_fade, 1e-3));
+}
+
+// The light that the line throws into the glass: along what is lit, and wide
+// around the head. It adds to what is dark and colors what is light, so that
+// what shows through the glass stays in it.
+float3 trail_glow(float3 color, float2 local, TrailPlace place) {
+    float beyond = max(max(place.along - composite_trail_along, -place.along), 0.0);
+    float along = 0.22 * exp(-length(float2(beyond, place.across)) / (0.25 * composite_trail_reach.y));
+    float reach = saturate(1.0 - length((local - composite_trail_head) / composite_trail_reach));
+    float wide = reach * reach;
+    float amount = composite_trail_glow * composite_trail_color.a * (along + wide - along * wide);
+    float3 light = composite_trail_color.rgb;
+    return color + amount * (composite_trail_lift * light * saturate(1.0 - color / composite_trail_ceiling)
+        - composite_trail_shade * (1.0 - light) * color);
+}
+
+float4 light_over(float4 below, float3 color, float alpha) {
+    return below * (1.0 - alpha) + float4(color, 1.0) * alpha;
+}
+
+// The line itself with its halo, over the glass and what is around it.
+float4 trail_line(float4 below, TrailPlace place) {
+    float opacity = composite_trail_color.a;
+    float beyond = max(max(place.along - composite_trail_along, -place.along), 0.0);
+    float played = length(float2(beyond, place.across));
+    float to_head = length(float2(place.along - composite_trail_along, place.across));
+    float late = trail_late(place);
+    float3 color = lerp(composite_trail_color.rgb, composite_trail_tip.rgb, late);
+    float halo = composite_trail_halo;
+    float strength = composite_trail_halo_opacity * opacity;
+    float edge = 0.5 * composite_pixel;
+
+    float beyond_way = max(max(place.along - composite_trail_length, -place.along), 0.0);
+    float way = length(float2(beyond_way, place.across));
+    below = light_over(below, composite_trail_groove.rgb, composite_trail_groove.a * opacity
+        * saturate((composite_trail_half_width - way + edge) / composite_pixel));
+
+    float outside_line = max(played - composite_trail_half_width, 0.0);
+    below = light_over(below, composite_trail_color.rgb, 0.4 * strength * gaussian(to_head, 3.6 * halo));
+    below = light_over(below, lerp(composite_trail_color.rgb, color, 0.6),
+        strength * gaussian(outside_line, halo));
+    // White next to the head washes out text below it, so this does not get
+    // stronger with the rest.
+    float outside_head = max(to_head - composite_trail_head_radius, 0.0);
+    below = light_over(below, composite_trail_tip.rgb,
+        min(1.5 * strength, 0.35 * opacity) * gaussian(outside_head, 1.5 * halo));
+
+    below = light_over(below, color,
+        opacity * saturate((composite_trail_half_width - played + edge) / composite_pixel));
+    if (composite_trail_mark >= 0.0) {
+        float to_mark = length(float2(place.along - composite_trail_mark, place.across));
+        below = light_over(below, composite_trail_tip.rgb,
+            0.7 * opacity * saturate((0.75 * composite_trail_head_radius - to_mark + edge) / composite_pixel));
+    }
+    return light_over(below, 1.0,
+        opacity * saturate((composite_trail_head_radius - to_head + edge) / composite_pixel));
+}
+
 // The glass inside its edge, its outline and shadow outside.
-float4 composite_material(float2 local, float2 window) {
-    Edge edge = glass_edge(local);
+float4 glass_surface(float2 local, float2 window, Edge edge, TrailPlace place) {
     float steepness = min(length(edge.normal), 1.0);
     float distance = edge.distance;
     float coverage = saturate(0.5 - distance / composite_pixel);
@@ -1857,23 +1999,36 @@ float4 composite_material(float2 local, float2 window) {
         }
     }
 
-    // Seen through a bevel shaped like a quarter circle, what is behind is
-    // read further inside towards the edge.
+    // The bevel bends what is behind it a little. In a strip along the edge it
+    // shows a mirror image of what is further inside instead. One lens for both
+    // would turn round somewhere between them and draw out whatever is there.
     float depth = max(-distance, 0.0);
-    float2 offset = 0.0;
     float sigma = composite_blur;
-    if (depth < composite_lens_depth) {
-        float x = depth / composite_lens_depth;
-        float height = sqrt((2.0 - x) * x);
-        offset = -normal * composite_lens_distance * (1.0 - height) / composite_pixel;
-        sigma = lerp(composite_edge_blur, sigma, smoothstep(0.0, 1.0, x));
+    float2 inwards = -normal / composite_pixel;
+    float mirrored = composite_mirror_width > 0.0
+        ? 1.0 - smoothstep(0.6, 1.0, depth / composite_mirror_width) : 0.0;
+    float4 behind = 0.0;
+    if (mirrored < 1.0) {
+        float bend = 0.0;
+        if (depth < composite_lens_depth) {
+            float x = depth / composite_lens_depth;
+            bend = composite_lens_distance * (1.0 - bevel_height(x));
+            sigma = lerp(composite_edge_blur, sigma, smoothstep(0.0, 1.0, x));
+        }
+        behind = backdrop_sample(window + inwards * bend, sigma);
+    }
+    if (mirrored > 0.0) {
+        float x = saturate(depth / composite_mirror_depth);
+        float height = bevel_height(x);
         // Next to the edge a pixel shows a long way of what is behind. Without
         // the blur to match, single lines of it would flash up there in passing.
-        float shrinking = composite_lens_distance * steepness * (1.0 - x)
-            / (composite_lens_depth * max(height, 0.1)) - 1.0;
-        sigma = max(sigma, 0.25 * shrinking);
+        float shrinking = composite_mirror_distance * steepness * (1.0 - x)
+            / (composite_mirror_depth * max(height, 0.1)) - 1.0;
+        float4 image = backdrop_sample(
+            window + inwards * composite_mirror_distance * (1.0 - height),
+            max(composite_edge_blur, 0.25 * shrinking));
+        behind = lerp(behind, image, mirrored);
     }
-    float4 behind = backdrop_sample(window + offset, sigma);
 
     float surroundings = 0.0;
     if (composite_surroundings_blur > 0.0) {
@@ -1904,6 +2059,10 @@ float4 composite_material(float2 local, float2 window) {
         color = lerp(color, saturate(lit), light);
     }
 
+    if (composite_trail_color.a > 0.0) {
+        color = trail_glow(color, local, place);
+    }
+
     if (composite_touch_strength > 0.0) {
         float2 delta = (window - composite_touch_position) / max(composite_touch_radius, 1e-3);
         color = lerp(color, 1.0, composite_touch_strength * exp(-dot(delta, delta)));
@@ -1915,6 +2074,18 @@ float4 composite_material(float2 local, float2 window) {
         material.rgb += (noise * 2.0 - 1.0) * composite_noise * material.a;
     }
     return saturate(material) * coverage + float4(0.0, 0.0, 0.0, outside * (1.0 - coverage));
+}
+
+float4 composite_material(float2 local, float2 window) {
+    Edge edge = glass_edge(local);
+    TrailPlace place;
+    place.along = 0.0;
+    place.across = 0.0;
+    if (composite_trail_color.a <= 0.0) {
+        return glass_surface(local, window, edge, place);
+    }
+    place = trail_place(local, edge);
+    return trail_line(glass_surface(local, window, edge, place), place);
 }
 
 float3 blend_colors(float3 below, float3 above) {
