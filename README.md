@@ -3,7 +3,7 @@
 > [!NOTE]
 > This is an unofficial fork of [zed-industries/gpui](https://github.com/zed-industries/gpui), made for [lapis](https://github.com/FYWinds/lapis). It is not affiliated with or endorsed by Zed Industries. For anything else use the original, and take questions about GPUI itself there.
 
-It starts from [`65a5483f`](https://github.com/zed-industries/gpui/commit/65a5483f1eb6a7c447b51fc62dac5f71e16b51d5). All that was changed since is in the commits of the branch `lapis-effects`:
+The changes are the commits of the branch `lapis-effects` on top of the original:
 
 * Effect layers: blur, glow, blend modes, masks and glass behind and around elements, and shaders of the application. Only for Direct3D 11.
 * Windows: a lost graphics device is survived, and destroyed windows are not woken.
