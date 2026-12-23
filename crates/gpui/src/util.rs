@@ -141,6 +141,18 @@ pub(crate) fn round_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
     round_half_toward_zero(logical * scale_factor)
 }
 
+/// With `even` a box gets an even number of pixels, so that one box in the middle of
+/// another has the same distance to both of its sides. A line of one or two stays one.
+#[inline]
+pub(crate) fn round_box_to_device_pixel(logical: f32, scale_factor: f32, even: bool) -> f32 {
+    let device = logical * scale_factor;
+    if even && device >= 2.5 {
+        (device / 2.0).round() * 2.0
+    } else {
+        round_half_toward_zero(device)
+    }
+}
+
 #[inline]
 pub(crate) fn round_stroke_to_device_pixel(logical: f32, scale_factor: f32) -> f32 {
     if logical == 0.0 {

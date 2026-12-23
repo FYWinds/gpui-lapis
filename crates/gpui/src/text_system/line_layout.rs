@@ -6,7 +6,7 @@ use itertools::Itertools;
 use smallvec::SmallVec;
 use std::{
     borrow::Borrow,
-    cell::RefCell,
+    cell::{Cell, RefCell},
     cmp,
     hash::{Hash, Hasher},
     ops::Range,
@@ -1017,6 +1017,8 @@ pub(super) struct LineLayoutCache {
     font_generation: Arc<AtomicUsize>,
     /// Records the generation represented by both frame caches.
     cached_font_generation: AtomicUsize,
+    /// See [`WindowTextSystem::set_middle`].
+    middle: Cell<Option<f32>>,
 }
 
 #[derive(Default)]
@@ -1100,6 +1102,14 @@ impl LineLayoutCache {
             platform_text_system,
             font_generation,
             cached_font_generation: AtomicUsize::new(cached_font_generation),
+            middle: Cell::new(None),
+        }
+    }
+
+    /// See [`WindowTextSystem::set_middle`].
+    pub(super) fn set_middle(&self, middle: Option<f32>) {
+        if self.middle.replace(middle) != middle {
+            self.state.take();
         }
     }
 
@@ -1317,6 +1327,11 @@ impl LineLayoutCache {
             let mut layout = self
                 .platform_text_system
                 .layout_line(&text, font_size, runs);
+            if let Some(middle) = self.middle.get() {
+                let above = (layout.ascent - layout.descent) / 2. - font_size * middle;
+                layout.ascent -= above;
+                layout.descent += above;
+            }
 
             if let Some(force_width) = force_width {
                 apply_force_width_to_layout(&mut layout, force_width);
@@ -1505,6 +1520,25 @@ mod tests {
         let state = text_system.line_layout_cache.state.borrow();
         let (key, _) = state.current_frame.lines.iter().next().unwrap();
         assert_eq!(key.text.as_ptr(), text.as_ptr());
+    }
+
+    #[test]
+    fn the_middle_of_a_line_is_where_it_was_set() {
+        let system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let runs = [TextRun {
+            len: 2,
+            ..Default::default()
+        }];
+        let baseline = |middle| {
+            system.set_middle(middle);
+            let line = system.layout_line("08", px(20.), &runs, None);
+            (line.baseline_offset(px(30.)), line.ascent + line.descent)
+        };
+        // The line needs as much height as before.
+        let (usual, height) = baseline(None);
+        assert_eq!(baseline(Some(0.35)), (px(15. + 0.35 * 20.), height));
+        assert_eq!(baseline(None), (usual, height));
     }
 
     #[test]

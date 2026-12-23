@@ -13,7 +13,7 @@ use crate::{
     CursorStyle, Decorations, DevicePixels, DisplayId, Edges, Entity, EntityId, EventEmitter,
     FileDropEvent, FocusHandle, FocusId, FontId, Global, GlobalElementId, GlyphId, GpuSpecs,
     HitboxId, Hsla, ImageId, InputHandler, InputPreference, IsZero, KeyBinding, KeyContext,
-    KeyDownEvent, KeyEvent, Keystroke, LayoutId, Modifiers, ModifiersChangedEvent,
+    KeyDownEvent, KeyEvent, Keystroke, LayoutBox, LayoutId, Modifiers, ModifiersChangedEvent,
     MonochromeSprite, MouseButton, MouseEvent, MouseMoveEvent, MouseUpEvent, NativeViewId,
     PaintedPath, Path, Pixels, PlatformAtlas, PlatformDisplay, PlatformInput, PlatformInputHandler,
     PlatformWindow, Point, PolychromeSprite, Priority, PromptButton, PromptLevel, Quad, Rems,
@@ -101,7 +101,7 @@ use self::a11y::A11y;
 #[cfg(not(target_family = "wasm"))]
 use self::a11y::ROOT_NODE_ID;
 use crate::util::{
-    ceil_to_device_pixel, floor_to_device_pixel, round_half_toward_zero,
+    ceil_to_device_pixel, floor_to_device_pixel, round_box_to_device_pixel, round_half_toward_zero,
     round_half_toward_zero_f64, round_stroke_to_device_pixel, round_to_device_pixel,
 };
 pub use prompts::*;
@@ -1471,6 +1471,8 @@ pub struct Window {
     rem_size_override_stack: SmallVec<[Pixels; 8]>,
     viewport_size: Size<Pixels>,
     layout_engine: Option<TaffyLayoutEngine>,
+    /// See [`Self::set_even_boxes`].
+    even_boxes: bool,
     pub(crate) root: Option<AnyView>,
     pub(crate) element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
@@ -2698,6 +2700,7 @@ impl Window {
             rem_size_override_stack: SmallVec::new(),
             viewport_size: content_size,
             layout_engine: Some(TaffyLayoutEngine::new()),
+            even_boxes: false,
             root: None,
             element_id_stack: ElementIdStack::default(),
             text_style_stack: Vec::new(),
@@ -3728,6 +3731,37 @@ impl Window {
         self.platform_window.set_min_size(size);
     }
 
+    /// Gives every box whose size is set in pixels or rems, every gap and every line of text an
+    /// even number of physical pixels.
+    ///
+    /// Sizes are rounded to whole pixels one by one, so at most scales a box of an odd size
+    /// ends up around one of an even size somewhere, and the one inside can't be in the middle.
+    /// This moves a size by at most one pixel. Padding that is different on two sides leaves an
+    /// even room between them. Boxes of one or two pixels, borders and margins stay as they are.
+    pub fn set_even_boxes(&mut self, even_boxes: bool) {
+        self.even_boxes = even_boxes;
+        if let Some(layout_engine) = self.layout_engine.as_mut() {
+            layout_engine.set_even_boxes(even_boxes);
+        }
+        self.refresh();
+    }
+
+    /// The length a box gets that asks for `length`, as it is drawn. For elements that place
+    /// what is in them by themselves, such as rows below each other.
+    pub fn box_length(&self, length: Pixels) -> Pixels {
+        let scale_factor = self.scale_factor();
+        px(round_box_to_device_pixel(length.0, scale_factor, self.even_boxes) / scale_factor)
+    }
+
+    /// Every box of the last frame, for tools that check a layout. The boxes around one come
+    /// before it.
+    pub fn layout_boxes(&mut self) -> Vec<LayoutBox> {
+        let scale_factor = self.scale_factor();
+        self.layout_engine
+            .as_mut()
+            .map_or_else(Vec::new, |engine| engine.layout_boxes(scale_factor))
+    }
+
     /// Overrides the display scale factor for tests.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_scale_factor(&mut self, scale_factor: f32) {
@@ -3806,7 +3840,12 @@ impl Window {
 
     /// The line height associated with the current text style.
     pub fn line_height(&self) -> Pixels {
-        self.text_style().line_height_in_pixels(self.rem_size())
+        let line_height = self.text_style().line_height_in_pixels(self.rem_size());
+        if self.even_boxes {
+            self.box_length(line_height)
+        } else {
+            line_height
+        }
     }
 
     /// Rounds a logical value to the nearest device pixel.

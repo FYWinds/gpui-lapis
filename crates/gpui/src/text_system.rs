@@ -789,6 +789,18 @@ impl WindowTextSystem {
         }
     }
 
+    /// What to put in the middle of a line of text: a height above the baseline, in ems.
+    /// `None` goes by the ascent and descent of the fonts.
+    ///
+    /// Those say what room a font needs, which most have more of above the letters than below.
+    /// Text beside an icon or alone in a button then looks too low, and a line in which a
+    /// fallback font takes part stands on another height than the one next to it. Half of the
+    /// height of the capitals is the middle for words, titles and numbers. Call before the
+    /// first frame.
+    pub fn set_middle(&self, middle: Option<f32>) {
+        self.line_layout_cache.set_middle(middle);
+    }
+
     /// See [`TextSystem::resolve_font`].
     pub fn resolve_font(&self, font: &Font) -> FontId {
         let generation = self.font_generation();

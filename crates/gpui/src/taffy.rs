@@ -3,10 +3,13 @@ use crate::{
     Style, Window,
     element::PathHash,
     size,
-    util::{round_half_toward_zero, round_stroke_to_device_pixel, round_to_device_pixel},
+    util::{
+        round_box_to_device_pixel, round_half_toward_zero, round_stroke_to_device_pixel,
+        round_to_device_pixel,
+    },
 };
 use gpui_util::collections::{FxHashMap, FxHashSet};
-use slotmap::{DefaultKey, KeyData, SecondaryMap};
+use slotmap::{DefaultKey, Key as _, KeyData, SecondaryMap};
 use smallvec::SmallVec;
 use std::{any::Any, fmt::Debug, ops::Range};
 use taffy::{
@@ -14,6 +17,7 @@ use taffy::{
     geometry::{Point as TaffyPoint, Rect as TaffyRect, Size as TaffySize},
     prelude::{max_content, min_content},
     style::AvailableSpace as TaffyAvailableSpace,
+    style_helpers::{FromLength, FromPercent, TaffyAuto},
     tree::NodeId,
 };
 
@@ -150,6 +154,8 @@ pub(crate) struct TaffyLayoutEngine {
     absolute_layouts: FxHashMap<LayoutId, AbsoluteLayout>,
     computed_layouts: FxHashSet<LayoutId>,
     layout_bounds_scratch_space: Vec<LayoutId>,
+    /// See [`Window::set_even_boxes`].
+    even_boxes: bool,
 }
 
 /// Where a node ended up in window coordinates, computed from its ancestors' layouts.
@@ -212,6 +218,7 @@ impl TaffyLayoutEngine {
             absolute_layouts: FxHashMap::default(),
             computed_layouts: FxHashSet::default(),
             layout_bounds_scratch_space: Vec::new(),
+            even_boxes: false,
         }
     }
 
@@ -337,7 +344,7 @@ impl TaffyLayoutEngine {
                 "layout node requested twice in one frame"
             );
             if node.stretched || !node.style.matches(style, rem_size, scale_factor) {
-                node.style = LayoutStyle::new(style, rem_size, scale_factor);
+                node.style = LayoutStyle::new(style, rem_size, scale_factor, self.even_boxes);
                 node.stretched = false;
                 let taffy_style = node.style.to_taffy();
                 if taffy.style(id).expect(EXPECT_MESSAGE) != &taffy_style {
@@ -349,7 +356,7 @@ impl TaffyLayoutEngine {
             }
             id
         } else {
-            let style = LayoutStyle::new(style, rem_size, scale_factor);
+            let style = LayoutStyle::new(style, rem_size, scale_factor, self.even_boxes);
             let taffy_style = style.to_taffy();
             let id = if let Some(id) = cache.free_nodes.pop() {
                 taffy.set_style(id, taffy_style).expect(EXPECT_MESSAGE);
@@ -661,6 +668,116 @@ impl TaffyLayoutEngine {
     // snapped independently, but the raw content-box origin can carry a
     // 1dp residual into descendants.
 
+    /// See [`Window::set_even_boxes`].
+    pub(crate) fn set_even_boxes(&mut self, even_boxes: bool) {
+        if self.even_boxes != even_boxes {
+            self.even_boxes = even_boxes;
+            self.clear_layout_cache();
+        }
+    }
+
+    /// See [`Window::layout_boxes`].
+    pub(crate) fn layout_boxes(&mut self, scale_factor: f32) -> Vec<LayoutBox> {
+        let drawn = self.cache.frame.wrapping_sub(1);
+        let mut waiting: Vec<(NodeId, Option<usize>)> = self
+            .cache
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.frame == drawn)
+            .map(|(key, _)| NodeId::from(key.data().as_ffi()))
+            .filter(|&id| self.taffy.parent(id).is_none())
+            .map(|id| (id, None))
+            .collect();
+        let mut boxes = Vec::new();
+        while let Some((id, parent)) = waiting.pop() {
+            let style = &self.cache.nodes[node_key(id)].style;
+            if style.display == crate::Display::None {
+                continue;
+            }
+            let size = style.size;
+            let is_absolute = style.position == crate::Position::Absolute;
+            let is_centered = self.taffy.parent(id).map_or(
+                Size {
+                    width: false,
+                    height: false,
+                },
+                |parent| self.is_centered(id, parent),
+            );
+            let bounds = self.absolute_layout(id.into(), scale_factor).bounds;
+            let layout = self.taffy.layout(id).expect(EXPECT_MESSAGE);
+            let to_logical = |edges: TaffyRect<f32>| Edges {
+                top: Pixels(edges.top / scale_factor),
+                right: Pixels(edges.right / scale_factor),
+                bottom: Pixels(edges.bottom / scale_factor),
+                left: Pixels(edges.left / scale_factor),
+            };
+            let index = boxes.len();
+            boxes.push(LayoutBox {
+                parent,
+                bounds,
+                border: to_logical(layout.border),
+                padding: to_logical(layout.padding),
+                is_absolute,
+                size,
+                is_measured: self.contexts.contains_key(node_key(id)),
+                is_centered,
+            });
+            waiting.extend(self.taffy.child_ids(id).map(|child| (child, Some(index))));
+        }
+        self.absolute_layouts.clear();
+        boxes
+    }
+
+    /// Whether a node stands in the middle of its parent, and nothing beside it.
+    fn is_centered(&self, id: NodeId, parent: NodeId) -> Size<bool> {
+        use crate::{AlignItems, AlignSelf, Display, FlexDirection, JustifyContent, Position};
+
+        let around = &self.cache.nodes[node_key(parent)].style;
+        let own = &self.cache.nodes[node_key(id)].style;
+        let is_absolute = own.position == Position::Absolute;
+        let in_flow = |child: &NodeId| {
+            let style = &self.cache.nodes[node_key(*child)].style;
+            style.display != Display::None && style.position != Position::Absolute
+        };
+        let is_alone = is_absolute || self.taffy.child_ids(parent).filter(in_flow).count() == 1;
+        // In lines below each other a box is only in the middle of its line.
+        let is_flex = around.display == Display::Flex
+            && (is_absolute || around.flex_wrap == crate::FlexWrap::NoWrap);
+        let main = is_flex && is_alone && around.justify_content == Some(JustifyContent::Center);
+        let cross = is_flex
+            && match own.align_self {
+                Some(own) => own == AlignSelf::Center,
+                None => around.align_items == Some(AlignItems::Center),
+            };
+        let is_row = matches!(
+            around.flex_direction,
+            FlexDirection::Row | FlexDirection::RowReverse
+        );
+        let (horizontal, vertical) = if is_row { (main, cross) } else { (cross, main) };
+        let on_axis = |parent_centers: bool, inset: [Length; 2], margin: [Length; 2]| {
+            // Insets place an absolute box whatever the parent does, and move any other one
+            // out of the middle.
+            if inset != [Length::Auto; 2] {
+                is_absolute && inset[0] == inset[1]
+            } else {
+                margin[0] == margin[1] && (parent_centers || is_alone && margin[0] == Length::Auto)
+            }
+        };
+        let (inset, margin) = (&own.inset, &own.margin);
+        Size {
+            width: on_axis(
+                horizontal,
+                [inset.left, inset.right],
+                [margin.left, margin.right],
+            ),
+            height: on_axis(
+                vertical,
+                [inset.top, inset.bottom],
+                [margin.top, margin.bottom],
+            ),
+        }
+    }
+
     pub(crate) fn layout_bounds(&mut self, id: LayoutId, scale_factor: f32) -> Bounds<Pixels> {
         self.absolute_layout(id, scale_factor).bounds
     }
@@ -728,6 +845,28 @@ impl LayoutCache {
         debug_assert!(self.free_nodes.iter().all(|&id| taffy.parent(id).is_none()));
         self.frame += 1;
     }
+}
+
+/// A box of the last frame, as [`Window::layout_boxes`] lists them.
+#[derive(Clone, Debug)]
+pub struct LayoutBox {
+    /// The place of the box around this one in the list. `None` for one that was laid
+    /// out on its own, such as the root of the window or a row of a list.
+    pub parent: Option<usize>,
+    /// Where it was drawn, relative to the outermost box around it.
+    pub bounds: Bounds<Pixels>,
+    /// The width of its border.
+    pub border: Edges<Pixels>,
+    /// The padding inside of that. An absolute box in it pays no regard to it.
+    pub padding: Edges<Pixels>,
+    /// Whether it is placed on its own, apart from the boxes beside it.
+    pub is_absolute: bool,
+    /// The size its style asks for.
+    pub size: Size<Length>,
+    /// Whether what is in it was measured, as text is.
+    pub is_measured: bool,
+    /// Whether it is meant to have the same distance to both sides of its parent.
+    pub is_centered: Size<bool>,
 }
 
 /// A unique identifier for a layout node, generated when requesting a layout from Taffy
@@ -820,14 +959,21 @@ macro_rules! layout_style {
         struct LayoutStyle {
             rem_size: Pixels,
             scale_factor: f32,
+            even_boxes: bool,
             $($field: $field_type,)*
         }
 
         impl LayoutStyle {
-            fn new(style: &Style, rem_size: Pixels, scale_factor: f32) -> Self {
+            fn new(
+                style: &Style,
+                rem_size: Pixels,
+                scale_factor: f32,
+                even_boxes: bool,
+            ) -> Self {
                 Self {
                     rem_size,
                     scale_factor,
+                    even_boxes,
                     $($field: Clone::clone(&style.$field),)*
                 }
             }
@@ -922,21 +1068,25 @@ impl LayoutStyle {
             scrollbar_width: self.scrollbar_width.to_taffy(rem_size, scale_factor),
             position: self.position.into(),
             inset: self.inset.to_taffy(rem_size, scale_factor),
-            size: self.size.to_taffy(rem_size, scale_factor),
-            min_size: self.min_size.to_taffy(rem_size, scale_factor),
-            max_size: self.max_size.to_taffy(rem_size, scale_factor),
+            size: self.box_size(&self.size),
+            min_size: self.box_size(&self.min_size),
+            max_size: self.box_size(&self.max_size),
             aspect_ratio: self.aspect_ratio,
             margin: self.margin.to_taffy(rem_size, scale_factor),
-            padding: self.padding.to_taffy(rem_size, scale_factor),
+            padding: self.box_padding(),
             border: border_widths_to_taffy(&self.border_widths, rem_size, scale_factor),
             align_items: self.align_items.map(Into::into).unwrap_or_default(),
             align_self: self.align_self.map(|x| x.into()),
             align_content: self.align_content.map(Into::into).unwrap_or_default(),
             justify_content: self.justify_content.map(Into::into).unwrap_or_default(),
-            gap: self.gap.to_taffy(rem_size, scale_factor),
+            // Otherwise what is stacked with gaps would be of an odd size again.
+            gap: TaffySize {
+                width: self.box_length(&self.gap.width),
+                height: self.box_length(&self.gap.height),
+            },
             flex_direction: self.flex_direction.into(),
             flex_wrap: self.flex_wrap.into(),
-            flex_basis: self.flex_basis.to_taffy(rem_size, scale_factor),
+            flex_basis: self.box_dimension(&self.flex_basis),
             flex_grow: self.flex_grow,
             flex_shrink: self.flex_shrink,
             grid_template_rows: to_grid_repeat(&self.grid_rows),
@@ -975,11 +1125,65 @@ impl ToTaffy<taffy::style::LengthPercentageAuto> for Length {
     }
 }
 
-impl ToTaffy<taffy::style::Dimension> for Length {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::prelude::Dimension {
-        match self {
-            Length::Definite(length) => length.to_taffy(rem_size, scale_factor),
-            Length::Auto => taffy::prelude::Dimension::auto(),
+impl LayoutStyle {
+    fn box_size<T>(&self, size: &Size<Length>) -> TaffySize<T>
+    where
+        T: FromLength + FromPercent + TaffyAuto,
+    {
+        TaffySize {
+            width: self.box_dimension(&size.width),
+            height: self.box_dimension(&size.height),
+        }
+    }
+
+    /// What the padding leaves of a box is even too: two sides that differ make up for
+    /// each other.
+    fn box_padding(&self) -> TaffyRect<taffy::style::LengthPercentage> {
+        let (rem_size, scale_factor) = (self.rem_size, self.scale_factor);
+        let pair = |near: &DefiniteLength, far: &DefiniteLength| {
+            let (DefiniteLength::Absolute(near), DefiniteLength::Absolute(far)) = (near, far)
+            else {
+                return [near, far].map(|side| side.to_taffy(rem_size, scale_factor));
+            };
+            let exact = [near, far].map(|side| side.to_pixels(rem_size).0 * scale_factor);
+            let mut device = exact.map(round_half_toward_zero);
+            if self.even_boxes && (device[0] + device[1]) % 2.0 != 0.0 {
+                let larger = usize::from(exact[1] > exact[0]);
+                device[larger] += if exact[larger] >= device[larger] {
+                    1.0
+                } else {
+                    -1.0
+                };
+            }
+            device.map(taffy::style::LengthPercentage::length)
+        };
+        let [top, bottom] = pair(&self.padding.top, &self.padding.bottom);
+        let [left, right] = pair(&self.padding.left, &self.padding.right);
+        TaffyRect {
+            top,
+            right,
+            bottom,
+            left,
+        }
+    }
+
+    fn box_dimension<T: FromLength + FromPercent + TaffyAuto>(&self, length: &Length) -> T {
+        match length {
+            Length::Definite(length) => self.box_length(length),
+            Length::Auto => T::AUTO,
+        }
+    }
+
+    fn box_length<T: FromLength + FromPercent>(&self, length: &DefiniteLength) -> T {
+        use taffy::style_helpers::{length as from_length, percent};
+
+        match length {
+            DefiniteLength::Absolute(length) => from_length(round_box_to_device_pixel(
+                length.to_pixels(self.rem_size).0,
+                self.scale_factor,
+                self.even_boxes,
+            )),
+            DefiniteLength::Fraction(fraction) => percent(*fraction),
         }
     }
 }
@@ -1006,15 +1210,6 @@ impl ToTaffy<taffy::style::LengthPercentageAuto> for DefiniteLength {
     }
 }
 
-impl ToTaffy<taffy::style::Dimension> for DefiniteLength {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::Dimension {
-        match self {
-            DefiniteLength::Absolute(length) => length.to_taffy(rem_size, scale_factor),
-            DefiniteLength::Fraction(fraction) => taffy::style::Dimension::percent(*fraction),
-        }
-    }
-}
-
 impl ToTaffy<taffy::style::LengthPercentage> for AbsoluteLength {
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::LengthPercentage {
         taffy::style::LengthPercentage::length(self.to_taffy(rem_size, scale_factor))
@@ -1024,12 +1219,6 @@ impl ToTaffy<taffy::style::LengthPercentage> for AbsoluteLength {
 impl ToTaffy<taffy::style::LengthPercentageAuto> for AbsoluteLength {
     fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::LengthPercentageAuto {
         taffy::style::LengthPercentageAuto::length(self.to_taffy(rem_size, scale_factor))
-    }
-}
-
-impl ToTaffy<taffy::style::Dimension> for AbsoluteLength {
-    fn to_taffy(&self, rem_size: Pixels, scale_factor: f32) -> taffy::style::Dimension {
-        taffy::style::Dimension::length(self.to_taffy(rem_size, scale_factor))
     }
 }
 
@@ -1945,5 +2134,132 @@ mod tests {
             taffy_border.left,
             taffy::style::LengthPercentage::length(2.0)
         );
+    }
+
+    /// What should stand in the middle but is nearer to one side, in device pixels.
+    fn off_center(window: &mut Window) -> Vec<String> {
+        let scale_factor = window.scale_factor();
+        let boxes = window.layout_boxes();
+        let mut found = Vec::new();
+        for one in &boxes {
+            let Some(parent) = one.parent.map(|parent| &boxes[parent]) else {
+                continue;
+            };
+            let room = parent.bounds.extend(parent.border.map(|width| -*width));
+            let padding = if one.is_absolute {
+                Edges::default()
+            } else {
+                parent.padding
+            };
+            let device = |length: Pixels| (length.0 * scale_factor).round();
+            let horizontal = [
+                device(one.bounds.left() - room.left() - padding.left),
+                device(room.right() - one.bounds.right() - padding.right),
+            ];
+            let vertical = [
+                device(one.bounds.top() - room.top() - padding.top),
+                device(room.bottom() - one.bounds.bottom() - padding.bottom),
+            ];
+            for (is_centered, [near, far]) in [
+                (one.is_centered.width, horizontal),
+                (one.is_centered.height, vertical),
+            ] {
+                if is_centered && near != far {
+                    found.push(format!("{near} and {far} at {scale_factor}"));
+                }
+            }
+        }
+        found
+    }
+
+    #[gpui::test]
+    fn even_boxes_have_the_same_distance_to_both_sides(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(800.), px(600.)), |_, _| FrameView {
+            frame: Rc::default(),
+            frames: Rc::new(vec![frame(|_| {
+                // A column of an automatic height with a gap and uneven padding, in it a
+                // switch, a ring around a dot that lies there by its insets, and a line.
+                div()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .w(px(97.))
+                    .pt(px(6.))
+                    .pb(px(3.))
+                    .gap(px(5.))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(36.))
+                            .h(px(22.))
+                            .child(div().size(px(16.))),
+                    )
+                    .child(
+                        div().relative().size(px(28.)).border_2().child(
+                            div()
+                                .absolute()
+                                .inset(px(3.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(div().size(px(17.)).child(div().h(px(1.)))),
+                        ),
+                    )
+                    .into_any_element()
+            })]),
+        });
+        let mut draw = |scale_factor: f32, even_boxes: bool| {
+            cx.update_window(window.into(), |_, window, cx| {
+                window.set_scale_factor(scale_factor);
+                window.set_even_boxes(even_boxes);
+                window.draw(cx).clear(cx);
+                let boxes = window.layout_boxes();
+                let lines = boxes
+                    .iter()
+                    .filter(|one| one.size.height == px(1.).into())
+                    .map(|one| (one.bounds.size.height.0 * scale_factor).round())
+                    .collect::<Vec<_>>();
+                (off_center(window), lines)
+            })
+            .expect("window should remain open")
+        };
+        let mut found_before = 0;
+        for scale_factor in [1., 1.25, 1.5, 1.75, 1.875, 2., 2.25] {
+            found_before += draw(scale_factor, false).0.len();
+            let (found, lines) = draw(scale_factor, true);
+            assert_eq!(found, Vec::<String>::new());
+            assert_eq!(lines, [round_to_device_pixel(1., scale_factor)]);
+        }
+        assert!(found_before > 0, "nothing was off without even boxes");
+    }
+
+    #[gpui::test]
+    fn rows_placed_by_box_length_touch_each_other(cx: &mut TestAppContext) {
+        let window = cx.open_window(size(px(800.), px(600.)), |_, _| FrameView {
+            frame: Rc::default(),
+            frames: Rc::new(vec![frame(|_| {
+                div()
+                    .children((0..3).map(|_| div().h(px(43.))))
+                    .into_any_element()
+            })]),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.set_even_boxes(true);
+            for scale_factor in [1., 1.25, 1.875] {
+                window.set_scale_factor(scale_factor);
+                window.draw(cx).clear(cx);
+                let row = window.box_length(px(43.));
+                let rows = window.layout_boxes();
+                let rows = rows.iter().filter(|one| one.size.height == px(43.).into());
+                let mut tops = rows.map(|row| row.bounds.top()).collect::<Vec<_>>();
+                tops.sort_by(|a, b| a.0.total_cmp(&b.0));
+                for (index, top) in tops.into_iter().enumerate() {
+                    assert!((top - row * index as f32).abs() < px(0.01));
+                }
+            }
+        })
+        .expect("window should remain open");
     }
 }
