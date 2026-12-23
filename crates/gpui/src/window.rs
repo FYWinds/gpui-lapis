@@ -3685,11 +3685,39 @@ impl Window {
         self.platform_window.show_character_palette();
     }
 
-    /// The scale factor of the display associated with the window. For example, it could
+    /// How many physical pixels a logical pixel of the content has. For example, it could
     /// return 2.0 for a "retina" display, indicating that each logical pixel should actually
-    /// be rendered as two pixels on screen.
+    /// be rendered as two pixels on screen. This includes [`Self::set_content_scale`].
     pub fn scale_factor(&self) -> f32 {
         self.scale_factor
+    }
+
+    /// The scale factor of the display associated with the window, without
+    /// [`Self::set_content_scale`]. [`Self::bounds`] is measured in it.
+    pub fn display_scale_factor(&self) -> f32 {
+        self.platform_window.display_scale_factor()
+    }
+
+    /// Draws the content larger or smaller than the display asks for, as zooming a web page
+    /// does: everything inside of the window is laid out again in pixels of another size.
+    ///
+    /// The window itself stays as large as it is. [`Self::bounds`], [`Self::window_bounds`],
+    /// [`Self::set_bounds`] and [`Self::set_min_size`] don't follow, so saved bounds mean the
+    /// same at every scale. [`Self::viewport_size`], [`Self::resize`] and the positions of input
+    /// are in pixels of the content.
+    ///
+    /// Only Windows supports it. It does nothing elsewhere.
+    pub fn set_content_scale(&mut self, scale: f32, cx: &mut App) {
+        self.platform_window.set_content_scale(scale);
+        if self.platform_window.scale_factor() != self.scale_factor {
+            self.bounds_changed(cx);
+        }
+    }
+
+    /// Changes [`WindowOptions::window_min_size`]. A window that is smaller stays so until it is
+    /// resized. Only Windows supports it.
+    pub fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
+        self.platform_window.set_min_size(size);
     }
 
     /// Overrides the display scale factor for tests.
@@ -9971,6 +9999,54 @@ mod tests {
                 (scale_factor, expected_bounds, resized_size)
             );
         }
+    }
+
+    #[test]
+    fn test_content_scale_is_apart_from_the_display_and_the_bounds() {
+        let mut cx = TestAppContext::single();
+        let window = cx.add_window(|_, _| EmptyView);
+        let handle: AnyWindowHandle = window.into();
+        cx.simulate_window_resize(handle, size(px(900.), px(600.)));
+        let notified = Rc::new(Cell::new(0));
+        let _observer = cx
+            .update_window(handle, |_, window, cx| {
+                let notified = notified.clone();
+                cx.new(|cx| {
+                    cx.observe_window_bounds(window, move |_, _, _| {
+                        notified.set(notified.get() + 1)
+                    })
+                    .detach();
+                    EmptyView
+                })
+            })
+            .unwrap();
+        let set = |scale: f32, cx: &mut TestAppContext| {
+            cx.update_window(handle, |_, window, cx| {
+                window.set_content_scale(scale, cx);
+                (
+                    window.scale_factor(),
+                    window.display_scale_factor(),
+                    window.bounds().size,
+                    window.viewport_size(),
+                )
+            })
+            .unwrap()
+        };
+        let bounds = size(px(900.), px(600.));
+        assert_eq!(
+            set(1.5, &mut cx),
+            (3., 2., bounds, size(px(600.), px(400.)))
+        );
+        assert_eq!(set(1.5, &mut cx).0, 3.);
+        assert_eq!(notified.get(), 1);
+
+        // Another display changes only its own part.
+        cx.simulate_window_scale_factor_change(handle, 1.);
+        assert_eq!(
+            set(1.5, &mut cx),
+            (1.5, 1., bounds, size(px(600.), px(400.)))
+        );
+        assert_eq!(set(1., &mut cx), (1., 1., bounds, bounds));
     }
 
     #[gpui::test]

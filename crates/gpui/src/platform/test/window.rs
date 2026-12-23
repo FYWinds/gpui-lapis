@@ -62,7 +62,9 @@ pub(crate) struct TestWindowState {
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
     is_fullscreen: bool,
+    /// Of the display.
     scale_factor: f32,
+    content_scale: f32,
     appearance: WindowAppearance,
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
@@ -165,6 +167,7 @@ impl TestWindow {
             is_fullscreen: false,
             // Preserve the test platform's historical 2x default.
             scale_factor: 2.0,
+            content_scale: 1.0,
             appearance: WindowAppearance::Light,
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
@@ -460,7 +463,8 @@ impl PlatformWindow for TestWindow {
     }
 
     fn content_size(&self) -> Size<Pixels> {
-        self.bounds().size
+        let lock = self.0.lock();
+        lock.bounds.size / lock.content_scale
     }
 
     fn resize(&mut self, size: Size<Pixels>) {
@@ -524,7 +528,7 @@ impl PlatformWindow for TestWindow {
                         let mut lock = state.lock();
                         (
                             lock.bounds.size,
-                            lock.scale_factor,
+                            lock.scale_factor * lock.content_scale,
                             lock.resize_callback.take(),
                         )
                     };
@@ -544,7 +548,16 @@ impl PlatformWindow for TestWindow {
     }
 
     fn scale_factor(&self) -> f32 {
+        let lock = self.0.lock();
+        lock.scale_factor * lock.content_scale
+    }
+
+    fn display_scale_factor(&self) -> f32 {
         self.0.lock().scale_factor
+    }
+
+    fn set_content_scale(&mut self, scale: f32) {
+        self.0.lock().content_scale = scale;
     }
 
     fn appearance(&self) -> WindowAppearance {

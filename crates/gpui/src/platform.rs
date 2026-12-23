@@ -1329,7 +1329,17 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
             bounds.size.height - (frame.height - content.height),
         ));
     }
+    /// How many physical pixels a logical one of the content has: the scale of
+    /// the display times the one of [`Self::set_content_scale`].
     fn scale_factor(&self) -> f32;
+    /// The scale of the display alone, which [`Self::bounds`] is measured in.
+    fn display_scale_factor(&self) -> f32 {
+        self.scale_factor()
+    }
+    /// See [`crate::Window::set_content_scale`].
+    fn set_content_scale(&mut self, _scale: f32) {}
+    /// See [`crate::Window::set_min_size`].
+    fn set_min_size(&mut self, _size: Option<Size<Pixels>>) {}
     fn appearance(&self) -> WindowAppearance;
     fn display(&self) -> Option<Rc<dyn PlatformDisplay>>;
     fn mouse_position(&self) -> Point<Pixels>;

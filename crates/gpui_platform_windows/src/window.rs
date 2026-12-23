@@ -155,12 +155,17 @@ impl std::ops::Deref for WindowsWindow {
 struct WindowsWindowState {
     frame: Cell<Bounds<DevicePixels>>,
     client_size: Cell<Size<DevicePixels>>,
-    min_size: Option<Size<Pixels>>,
+    min_size: Cell<Option<Size<Pixels>>>,
     restore: Cell<Option<Restore>>,
     border_offset: WindowBorderOffset,
     window_theme: RefCell<Option<Owned<HTHEME>>>,
     appearance: Cell<WindowAppearance>,
     background_appearance: Cell<WindowBackgroundAppearance>,
+    /// Of the display the window is on. Its frame is measured in this.
+    display_scale: Cell<f32>,
+    /// What the application chose, see `Window::set_content_scale`.
+    content_scale: Cell<f32>,
+    /// Both together. Everything inside of the client area is measured in this.
     scale_factor: Cell<f32>,
     restore_from_minimized: Cell<Option<Box<dyn FnMut(RequestFrameOptions)>>>,
 
@@ -253,9 +258,11 @@ impl WindowsWindowState {
             window_theme: RefCell::new(None),
             appearance: Cell::new(appearance),
             background_appearance: Cell::new(WindowBackgroundAppearance::Opaque),
+            display_scale: Cell::new(scale_factor),
+            content_scale: Cell::new(1.),
             scale_factor: Cell::new(scale_factor),
             restore_from_minimized: Cell::new(restore_from_minimized),
-            min_size,
+            min_size: Cell::new(min_size),
             callbacks,
             frame_signal: Arc::new(PlatformFrameSignal::new()),
             input_handler: Cell::new(input_handler),
@@ -293,7 +300,13 @@ impl WindowsWindowState {
     }
 
     fn bounds(&self) -> Bounds<Pixels> {
-        self.frame.get().to_pixels(self.scale_factor.get())
+        self.frame.get().to_pixels(self.display_scale.get())
+    }
+
+    fn scale_changed(&self) {
+        let scale_factor = self.display_scale.get() * self.content_scale.get();
+        self.scale_factor.set(scale_factor);
+        self.direct_manipulation.set_scale_factor(scale_factor);
     }
 
     fn window_rect_for_frame(&self, frame: Bounds<DevicePixels>) -> RECT {
@@ -416,7 +429,7 @@ impl WindowsWindowState {
         // Keep the frame measured on the restore monitor when this HWND's borders
         // have been recomputed for a different DPI.
         let capture_scale = get_scale_factor_for_monitor(monitor).log_err()?;
-        if capture_scale != self.scale_factor.get() {
+        if capture_scale != self.display_scale.get() {
             return None;
         }
         Some(RestoreFrame {
@@ -455,7 +468,7 @@ impl WindowsWindowState {
             // WM_MOVE can precede WM_DPICHANGED and hasn't updated `display` yet.
             // SAFETY: This is the live HWND being restored on its owner thread.
             let monitor = unsafe { MonitorFromWindow(self.hwnd, MONITOR_DEFAULTTONULL) };
-            if monitor == restore.monitor && restore.scale_factor() != self.scale_factor.get() {
+            if monitor == restore.monitor && restore.scale_factor() != self.display_scale.get() {
                 self.pending_dpi_change_frame.set(Some(restore.bounds));
             }
         }
@@ -1025,7 +1038,7 @@ impl PlatformWindow for WindowsWindow {
                         };
                         display.scale_factor()
                     }
-                    None => this.state.scale_factor.get(),
+                    None => this.state.display_scale.get(),
                 };
                 let frame = bounds.to_device_pixels(scale_factor);
                 this.state
@@ -1038,6 +1051,19 @@ impl PlatformWindow for WindowsWindow {
 
     fn scale_factor(&self) -> f32 {
         self.state.scale_factor.get()
+    }
+
+    fn display_scale_factor(&self) -> f32 {
+        self.state.display_scale.get()
+    }
+
+    fn set_content_scale(&mut self, scale: f32) {
+        self.state.content_scale.set(scale);
+        self.state.scale_changed();
+    }
+
+    fn set_min_size(&mut self, size: Option<Size<Pixels>>) {
+        self.state.min_size.set(size);
     }
 
     fn appearance(&self) -> WindowAppearance {
@@ -2853,11 +2879,11 @@ mod tests {
             async move |cx, hwnd, _| {
                 let frame = save(cx).0.get_bounds();
                 let inner = platform.window_for_test(hwnd).unwrap();
-                let scale = inner.state.scale_factor.get();
-                inner.state.scale_factor.set(scale + 1.);
+                let scale = inner.state.display_scale.get();
+                inner.state.display_scale.set(scale + 1.);
                 maximize(hwnd);
                 let saved = save(cx).0;
-                inner.state.scale_factor.set(scale);
+                inner.state.display_scale.set(scale);
                 (frame, saved)
             },
         )?;
@@ -2893,6 +2919,45 @@ mod tests {
             );
         }
         Ok(())
+    }
+
+    #[test]
+    fn content_scale_leaves_the_frame_and_moves_everything_inside() -> anyhow::Result<()> {
+        use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_MOUSEMOVE};
+
+        let platform = std::rc::Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        inspect_window_on(
+            platform.clone(),
+            gpui::WindowBounds::Windowed,
+            None,
+            async move |cx, hwnd, _| {
+                let inner = platform.window_for_test(hwnd).unwrap();
+                let (bounds, client, display) = cx
+                    .update(|window, _| {
+                        let scale = window.scale_factor();
+                        let client = window.viewport_size().to_device_pixels(scale);
+                        (window.window_bounds(), client, scale)
+                    })
+                    .unwrap();
+                for content in [1.5, 0.75, 1.] {
+                    let scale = display * content;
+                    cx.update(|window, cx| {
+                        window.set_content_scale(content, cx);
+                        assert_eq!(window.scale_factor(), scale);
+                        assert_eq!(window.display_scale_factor(), display);
+                        assert_eq!(window.window_bounds(), bounds);
+                        assert_eq!(window.viewport_size(), client.to_pixels(scale));
+                    })
+                    .unwrap();
+
+                    let at = super::LPARAM(96 << 16 | 48);
+                    // SAFETY: The window is alive on this thread, and the message has no pointer.
+                    unsafe { SendMessageW(hwnd, WM_MOUSEMOVE, None, Some(at)) };
+                    let pointer = point(px(48. / scale), px(96. / scale));
+                    assert_eq!(inner.state.mouse_position.get(), pointer);
+                }
+            },
+        )
     }
 
     #[test]

@@ -17,7 +17,7 @@ use windows::{
     core::{Owned, PCWSTR, w},
 };
 
-use crate::display::WindowsDisplay;
+use crate::display::{WindowsDisplay, get_monitor_info};
 use crate::graphics::FrameReadiness;
 use crate::keyboard::{current_capslock, current_modifiers, parse_normal_key};
 use crate::messages::{
@@ -164,16 +164,25 @@ impl WindowsWindowInner {
     }
 
     fn handle_get_min_max_info_msg(&self, lparam: LPARAM) -> Option<isize> {
-        let min_size = self.state.min_size?;
-        let scale_factor = self.state.scale_factor.get();
-        let boarder_offset = &self.state.border_offset;
+        let min_size = self.state.min_size.get()?;
+        // One that is larger than the screen would put its edges out of reach.
+        let work = get_monitor_info(self.state.display.get().handle)
+            .log_err()?
+            .monitorInfo
+            .rcWork;
+        let room = size(
+            DevicePixels(work.right - work.left),
+            DevicePixels(work.bottom - work.top),
+        );
+        let min_size = min_size
+            .to_device_pixels(self.state.display_scale.get())
+            .min(&room);
+        let border_offset = &self.state.border_offset;
 
         unsafe {
             let minmax_info = &mut *(lparam.0 as *mut MINMAXINFO);
-            minmax_info.ptMinTrackSize.x = min_size.width.scale(scale_factor).as_f32() as i32
-                + boarder_offset.width_offset.get();
-            minmax_info.ptMinTrackSize.y = min_size.height.scale(scale_factor).as_f32() as i32
-                + boarder_offset.height_offset.get();
+            minmax_info.ptMinTrackSize.x = min_size.width.0 + border_offset.width_offset.get();
+            minmax_info.ptMinTrackSize.y = min_size.height.0 + border_offset.height_offset.get();
         }
         Some(0)
     }
@@ -967,16 +976,14 @@ impl WindowsWindowInner {
         let new_dpi = wparam.loword() as f32;
 
         let is_maximized = self.state.is_maximized();
-        let new_scale_factor = new_dpi / USER_DEFAULT_SCREEN_DPI as f32;
-        self.state.scale_factor.set(new_scale_factor);
+        self.state
+            .display_scale
+            .set(new_dpi / USER_DEFAULT_SCREEN_DPI as f32);
+        self.state.scale_changed();
         self.state
             .border_offset
             .update(handle, new_dpi as u32, self.hide_title_bar)
             .log_err();
-
-        self.state
-            .direct_manipulation
-            .set_scale_factor(new_scale_factor);
 
         if is_maximized {
             // SAFETY: This is the live HWND receiving WM_DPICHANGED.
