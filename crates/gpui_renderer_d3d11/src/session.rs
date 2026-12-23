@@ -179,7 +179,7 @@ impl DeviceMonitor {
         if self.current.devices.is_none() {
             return self.try_again(now);
         }
-        if let Some(reason) = self.loss() {
+        if let Some(reason) = self.loss(now) {
             log::error!(
                 "Lost the graphics device after {:.1} s: {reason}",
                 now.duration_since(self.created).as_secs_f32(),
@@ -207,7 +207,21 @@ impl DeviceMonitor {
     }
 
     /// Why the devices can't be used any more, if they can't.
-    fn loss(&self) -> Option<String> {
+    fn loss(&mut self, now: Instant) -> Option<String> {
+        #[cfg(feature = "device-loss-simulation")]
+        if let Some(loss) = crate::simulation::take_loss() {
+            if loss.forget_history {
+                self.schedule.forget(now);
+            }
+            match self.current.devices.as_ref()?.removable.as_ref() {
+                // SAFETY: removing a device only makes its calls fail.
+                Some(device) => unsafe { device.RemoveDevice() },
+                None => return Some(format!("{loss:?}")),
+            }
+        }
+        // Otherwise only read by the simulation.
+        let _ = now;
+
         let devices = self.current.devices.as_ref()?;
         if let Err(error) = devices.check() {
             let reason = match error.code() {
@@ -291,5 +305,210 @@ impl DeviceMonitor {
             generation,
             devices,
         };
+    }
+}
+
+// The device is removed through Direct3D 12, so every call after that fails as
+// it does when a driver is reset.
+#[cfg(all(test, feature = "device-loss-simulation", feature = "test-support"))]
+mod tests {
+    use std::borrow::Cow;
+
+    use anyhow::{Context as _, Result};
+    use gpui::{
+        AtlasKey, BgraImage, Bounds, ContentMask, Corners, DevicePixels, ImageId, PlatformAtlas,
+        PolychromeSprite, Quad, RenderImageParams, ScaledPixels, Scene, WindowBackgroundAppearance,
+        point, size,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, WS_EX_NOREDIRECTIONBITMAP, WS_POPUP,
+    };
+    use windows::core::w;
+
+    use super::*;
+    use crate::{FontRenderingParams, FrameReadiness};
+
+    const SIDE: i32 = 64;
+    const BACKGROUND: WindowBackgroundAppearance = WindowBackgroundAppearance::Transparent;
+
+    /// A window that is never shown.
+    struct HiddenWindow(HWND);
+
+    impl HiddenWindow {
+        fn new() -> Result<Self> {
+            // SAFETY: the class belongs to the system and no pointers are kept.
+            let window = unsafe {
+                CreateWindowExW(
+                    WS_EX_NOREDIRECTIONBITMAP,
+                    w!("STATIC"),
+                    None,
+                    WS_POPUP,
+                    0,
+                    0,
+                    SIDE,
+                    SIDE,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }?;
+            Ok(Self(window))
+        }
+    }
+
+    impl Drop for HiddenWindow {
+        fn drop(&mut self) {
+            // SAFETY: the window was created on this thread and nobody else destroys it.
+            unsafe { DestroyWindow(self.0) }.expect("the window is still there");
+        }
+    }
+
+    fn renderer(window: &HiddenWindow, shared: &Arc<SharedDevices>) -> D3D11WindowRenderer {
+        let font_params = FontRenderingParams {
+            gamma_ratios: gpui::get_gamma_correction_ratios(1.8),
+            grayscale_enhanced_contrast: 1.0,
+            subpixel_enhanced_contrast: 0.5,
+            is_bgr: false,
+        };
+        D3D11WindowRenderer::new(window.0, shared.clone(), false, font_params)
+    }
+
+    /// A rectangle with an image on it, which is put into the atlas.
+    fn paint(atlas: &dyn PlatformAtlas) -> Result<Option<Scene>> {
+        let key = AtlasKey::Image(RenderImageParams {
+            image_id: ImageId(1),
+            frame_index: 0,
+        });
+        let image = size(DevicePixels(8), DevicePixels(8));
+        let tile = atlas.get_or_insert_with(key, &mut || {
+            Ok(Some((image, Cow::Owned([200, 100, 50, 255].repeat(64)))))
+        })?;
+        let Some(tile) = tile else {
+            return Ok(None);
+        };
+        let area = |origin: f32, side: f32| {
+            Bounds::new(
+                point(ScaledPixels(origin), ScaledPixels(origin)),
+                size(ScaledPixels(side), ScaledPixels(side)),
+            )
+        };
+        let content_mask = ContentMask {
+            bounds: area(0., SIDE as f32),
+        };
+        let mut scene = Scene::default();
+        scene.insert_primitive(Quad {
+            bounds: area(8., 40.),
+            content_mask,
+            background: gpui::blue().into(),
+            ..Quad::default()
+        });
+        scene.insert_primitive(PolychromeSprite {
+            order: 0,
+            pad: 0,
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds: area(16., 24.),
+            content_mask,
+            corner_radii: Corners::default(),
+            tile,
+        });
+        scene.finish();
+        Ok(Some(scene))
+    }
+
+    fn picture(renderer: &mut D3D11WindowRenderer) -> Result<BgraImage> {
+        let atlas = renderer.sprite_atlas();
+        let scene = paint(atlas.as_ref())?.context("the atlas takes tiles")?;
+        renderer.draw(&scene, BACKGROUND)?;
+        renderer.render_to_image(&scene, BACKGROUND)
+    }
+
+    /// Lets time pass for `monitor` until something happens.
+    fn wait_for_event(monitor: &mut DeviceMonitor, now: &mut Instant) -> DeviceEvent {
+        loop {
+            if let Some(event) = monitor.poll(*now) {
+                return event;
+            }
+            *now += Duration::from_millis(50);
+        }
+    }
+
+    #[test]
+    fn windows_draw_the_same_after_their_device_was_removed() -> Result<()> {
+        let devices = DirectXDevices::new_removable()?;
+        let removable = devices.removable.clone().context("a removable device")?;
+        let shared = Arc::new(SharedDevices::new(Some(devices), None));
+        let mut monitor = DeviceMonitor::new(shared.clone());
+        let mut now = Instant::now();
+        assert_eq!(monitor.poll(now), None);
+
+        let windows = [HiddenWindow::new()?, HiddenWindow::new()?];
+        let mut renderers = windows.each_ref().map(|window| renderer(window, &shared));
+        let mut before = Vec::new();
+        for renderer in &mut renderers {
+            renderer.resize(size(DevicePixels(SIDE), DevicePixels(SIDE)));
+            assert_eq!(renderer.prepare_frame(), FrameReadiness::Ready);
+            before.push(picture(renderer)?);
+        }
+        assert!(before[0].as_bytes().iter().any(|byte| *byte != 0));
+
+        // SAFETY: only makes the calls of this device fail.
+        unsafe { removable.RemoveDevice() };
+        // One window is in the middle of a frame, the other about to start one.
+        let atlas = renderers[0].sprite_atlas();
+        let scene = paint(atlas.as_ref())?.context("the tile is still there")?;
+        renderers[0].draw(&scene, BACKGROUND)?;
+        for renderer in &mut renderers {
+            assert_eq!(renderer.prepare_frame(), FrameReadiness::Unavailable);
+            assert!(paint(renderer.sprite_atlas().as_ref())?.is_none());
+            assert!(renderer.gpu_specs().is_none());
+        }
+        // Opened while there is no device.
+        let late_window = HiddenWindow::new()?;
+        let mut late = renderer(&late_window, &shared);
+        late.resize(size(DevicePixels(SIDE), DevicePixels(SIDE)));
+        assert_eq!(late.prepare_frame(), FrameReadiness::Unavailable);
+
+        assert_eq!(monitor.poll(now), Some(DeviceEvent::Changed));
+        assert_eq!(renderers[0].prepare_frame(), FrameReadiness::Unavailable);
+        assert_eq!(wait_for_event(&mut monitor, &mut now), DeviceEvent::Changed);
+
+        for renderer in renderers.iter_mut().chain([&mut late]) {
+            assert_eq!(renderer.prepare_frame(), FrameReadiness::Recreated);
+            assert_eq!(picture(renderer)?.as_bytes(), before[0].as_bytes());
+            assert_eq!(renderer.prepare_frame(), FrameReadiness::Ready);
+        }
+        assert_eq!(wait_for_event(&mut monitor, &mut now), DeviceEvent::Repaint);
+        Ok(())
+    }
+
+    #[test]
+    fn devices_that_a_window_rejects_are_replaced_once() -> Result<()> {
+        let shared = Arc::new(SharedDevices::new(Some(DirectXDevices::new()?), None));
+        let mut monitor = DeviceMonitor::new(shared.clone());
+        let mut now = Instant::now();
+        shared.reject(shared.generation());
+        assert_eq!(monitor.poll(now), Some(DeviceEvent::Changed));
+        assert_eq!(wait_for_event(&mut monitor, &mut now), DeviceEvent::Changed);
+        assert!(shared.current().devices.is_some());
+        assert_eq!(wait_for_event(&mut monitor, &mut now), DeviceEvent::Repaint);
+        Ok(())
+    }
+
+    /// As it is when a window can't be opened on a machine whose driver fails.
+    #[test]
+    fn a_session_without_devices_gets_them_later() -> Result<()> {
+        let shared = Arc::new(SharedDevices::new(None, None));
+        let mut monitor = DeviceMonitor::new(shared.clone());
+        let window = HiddenWindow::new()?;
+        let mut renderer = renderer(&window, &shared);
+        assert_eq!(renderer.prepare_frame(), FrameReadiness::Unavailable);
+        renderer.draw(&Scene::default(), BACKGROUND)?;
+        let mut now = Instant::now();
+        assert_eq!(wait_for_event(&mut monitor, &mut now), DeviceEvent::Changed);
+        assert_eq!(renderer.prepare_frame(), FrameReadiness::Recreated);
+        picture(&mut renderer)?;
+        Ok(())
     }
 }

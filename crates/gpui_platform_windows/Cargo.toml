@@ -23,6 +23,8 @@ d3d11 = ["dep:gpui_renderer_d3d11"]
 bench-support = ["gpui/bench-support", "headless-renderer", "gpui_renderer_d3d11?/bench-support"]
 test-support = ["gpui/test-support", "headless-renderer", "gpui_renderer_d3d11?/test-support"]
 headless-renderer = ["gpui/headless-renderer", "gpui_renderer_d3d11?/headless-renderer"]
+# `simulate_device_loss`, for trying out in an app what happens when the GPU goes away.
+device-loss-simulation = ["gpui_renderer_d3d11?/device-loss-simulation"]
 
 [build-dependencies]
 embed-resource = { version = "3.0", optional = true }

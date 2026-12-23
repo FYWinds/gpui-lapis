@@ -5,6 +5,8 @@ pub use gpui::Platform;
 
 #[cfg(target_family = "wasm")]
 pub use gpui_platform_web::WebBackendPreference;
+#[cfg(all(target_os = "windows", feature = "device-loss-simulation"))]
+pub use gpui_platform_windows::{SimulatedDeviceLoss, simulate_device_loss};
 
 use std::rc::Rc;
 

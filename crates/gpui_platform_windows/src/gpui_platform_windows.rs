@@ -23,6 +23,8 @@ pub use platform::WindowsPlatform;
 // `cfg(test)` here doesn't build `gpui_renderer_d3d11`'s headless renderer; only its features do.
 #[cfg(all(feature = "d3d11", feature = "headless-renderer"))]
 pub use gpui_renderer_d3d11::D3D11HeadlessRenderer;
+#[cfg(all(feature = "d3d11", feature = "device-loss-simulation"))]
+pub use gpui_renderer_d3d11::{SimulatedDeviceLoss, simulate_device_loss};
 
 /// Returns a new DirectWrite text system, without a [`WindowsPlatform`].
 ///

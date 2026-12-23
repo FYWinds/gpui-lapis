@@ -20,6 +20,11 @@ bench-support = ["gpui/bench-support", "headless-renderer"]
 test-support = ["gpui/test-support", "headless-renderer"]
 # A renderer that draws scenes into an offscreen texture and reads them back.
 headless-renderer = ["gpui/headless-renderer"]
+# `simulate_device_loss`, for trying out in an app what happens when the GPU goes away.
+device-loss-simulation = [
+    "windows/Win32_Graphics_Direct3D11on12",
+    "windows/Win32_Graphics_Direct3D12",
+]
 
 [target.'cfg(target_os = "windows")'.dependencies]
 anyhow.workspace = true

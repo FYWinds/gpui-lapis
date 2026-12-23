@@ -79,6 +79,8 @@ pub(crate) struct DirectXDevices {
     pub(crate) device_context: ID3D11DeviceContext,
     pub(crate) identity: AdapterIdentity,
     pub(crate) is_software: bool,
+    #[cfg(feature = "device-loss-simulation")]
+    pub(crate) removable: Option<windows::Win32::Graphics::Direct3D12::ID3D12Device5>,
 }
 
 impl DirectXDevices {
@@ -91,6 +93,9 @@ impl DirectXDevices {
     /// Creates a device on the first adapter within `scope` that supports
     /// GPUI's feature level.
     pub(crate) fn create(scope: AdapterScope, preferred: Option<AdapterIdentity>) -> Result<Self> {
+        #[cfg(feature = "device-loss-simulation")]
+        let hardware_fails = crate::simulation::begin_attempt()?;
+
         let debug_layer_available = check_debug_layer_available();
         let dxgi_factory =
             get_dxgi_factory(debug_layer_available).context("Creating DXGI factory")?;
@@ -103,6 +108,11 @@ impl DirectXDevices {
             }
             let name = adapter_name(&desc);
             let created = create_device(&adapter, debug_layer_available);
+            #[cfg(feature = "device-loss-simulation")]
+            let created = created.and_then(|created| {
+                anyhow::ensure!(is_software || !hardware_fails, "simulated failure");
+                Ok(created)
+            });
             match created {
                 Ok(created) => {
                     log::info!(
@@ -117,6 +127,8 @@ impl DirectXDevices {
                         device_context: created.device_context,
                         identity,
                         is_software,
+                        #[cfg(feature = "device-loss-simulation")]
+                        removable: created.removable,
                     });
                 }
                 Err(error) => {
@@ -126,6 +138,26 @@ impl DirectXDevices {
             }
         }
         Err(failure.unwrap_or_else(|| anyhow::anyhow!("No graphics adapter to use ({scope:?})")))
+    }
+
+    /// Creates a device that a test can remove, on the first adapter.
+    #[cfg(all(test, feature = "device-loss-simulation"))]
+    pub(crate) fn new_removable() -> Result<Self> {
+        let dxgi_factory = get_dxgi_factory(false)?;
+        let (adapter, desc) = adapters(&dxgi_factory)?
+            .into_iter()
+            .next()
+            .context("No graphics adapter")?;
+        let created = crate::simulation::create_removable_device(&adapter)?;
+        Ok(Self {
+            adapter,
+            dxgi_factory,
+            device: created.device,
+            device_context: created.device_context,
+            identity: AdapterIdentity::of(&desc),
+            is_software: is_software(&desc),
+            removable: created.removable,
+        })
     }
 
     pub(crate) fn rank(&self, preferred: Option<AdapterIdentity>) -> AdapterRank {
@@ -263,9 +295,15 @@ pub(crate) struct CreatedDevice {
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
     pub(crate) feature_level: D3D_FEATURE_LEVEL,
+    #[cfg(feature = "device-loss-simulation")]
+    pub(crate) removable: Option<windows::Win32::Graphics::Direct3D12::ID3D12Device5>,
 }
 
 fn create_device(adapter: &IDXGIAdapter1, debug_layer_available: bool) -> Result<CreatedDevice> {
+    #[cfg(feature = "device-loss-simulation")]
+    if crate::simulation::wants_removable_devices() {
+        return crate::simulation::create_removable_device(adapter);
+    }
     let created = create_d3d11_device(adapter, debug_layer_available)?;
 
     let mut data = D3D11_FEATURE_DATA_D3D10_X_HARDWARE_OPTIONS::default();
@@ -316,5 +354,7 @@ fn create_d3d11_device(
         device: device.context("no device was returned")?,
         device_context: device_context.context("no device context was returned")?,
         feature_level,
+        #[cfg(feature = "device-loss-simulation")]
+        removable: None,
     })
 }

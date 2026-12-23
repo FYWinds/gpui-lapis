@@ -179,6 +179,12 @@ impl RecoverySchedule {
         self.strikes = self.strikes.min(MAX_STRIKES - 1);
         self.look_for_better(now, rank);
     }
+
+    /// Lets the next loss count as the first.
+    #[cfg(feature = "device-loss-simulation")]
+    pub(crate) fn forget(&mut self, now: Instant) {
+        *self = Self::new(now);
+    }
 }
 
 #[cfg(test)]
