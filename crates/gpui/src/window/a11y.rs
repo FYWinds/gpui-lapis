@@ -246,6 +246,12 @@ impl A11y {
         self.active_this_frame
     }
 
+    /// Leaves out what is drawn from now on, if `active` is false, or no longer
+    /// does. Returns how it was before.
+    pub(super) fn replace_active(&mut self, active: bool) -> bool {
+        std::mem::replace(&mut self.active_this_frame, active)
+    }
+
     pub(crate) fn push_node(
         &mut self,
         id: NodeId,

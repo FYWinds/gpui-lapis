@@ -80,6 +80,7 @@ pub(crate) mod a11y;
 mod dispatch;
 mod effect;
 mod focus;
+mod inert;
 mod native_view;
 mod prompts;
 mod replay;
@@ -786,6 +787,7 @@ pub(crate) struct DeferredDraw {
     element_id_stack: ElementIdStack,
     text_style_stack: Vec<TextStyleRefinement>,
     content_mask: Option<ContentMask<Pixels>>,
+    is_inert: bool,
     rem_size: Pixels,
     element: Option<AnyElement>,
     absolute_offset: Point<Pixels>,
@@ -1479,6 +1481,8 @@ pub struct Window {
     /// During prepaint inside an effect layer, the content mask the elements
     /// will be painted with, which differs from the one that clips hitboxes.
     layer_mask: Option<ContentMask<Pixels>>,
+    /// Set by [`Self::with_inert`].
+    is_inert: bool,
     requested_autoscroll: Option<Bounds<Pixels>>,
     /// The [`TextInputConfiguration`] most recently forwarded to the platform
     /// window, so that only actual changes are forwarded (reconfiguring a live
@@ -2699,6 +2703,7 @@ impl Window {
             element_offset_stack: Vec::new(),
             content_mask_stack: Vec::new(),
             layer_mask: None,
+            is_inert: false,
             element_opacity: 1.0,
             requested_autoscroll: None,
             last_text_input_configuration: None,
@@ -4618,8 +4623,11 @@ impl Window {
 
                 let ((), prepaint_range) = self.capture_prepaint(|window| {
                     if let Some(mut element) = element {
-                        let content_mask =
-                            window.next_frame.deferred_draws[deferred_draw_ix].content_mask;
+                        let DeferredDraw {
+                            content_mask,
+                            is_inert,
+                            ..
+                        } = window.next_frame.deferred_draws[deferred_draw_ix];
                         let ((), accessed_entities) = cx.detect_accessed_entities(|cx| {
                             window.with_rendered_view(current_view, |window| {
                                 window.with_rem_size(Some(rem_size), |window| {
@@ -4627,7 +4635,9 @@ impl Window {
                                         absolute_offset,
                                         |window| {
                                             window.with_content_mask(content_mask, |window| {
-                                                element.prepaint(window, cx);
+                                                window.with_inert_if(is_inert, |window| {
+                                                    element.prepaint(window, cx);
+                                                });
                                             });
                                         },
                                     );
@@ -4685,7 +4695,9 @@ impl Window {
                         window.with_rendered_view(deferred_draw.current_view, |window| {
                             window.with_content_mask(content_mask, |window| {
                                 window.with_rem_size(Some(deferred_draw.rem_size), |window| {
-                                    element.paint(window, cx);
+                                    window.with_inert_if(deferred_draw.is_inert, |window| {
+                                        element.paint(window, cx);
+                                    });
                                 });
                             })
                         })
@@ -4768,6 +4780,7 @@ impl Window {
                     element_id_stack: deferred_draw.element_id_stack.clone(),
                     text_style_stack: deferred_draw.text_style_stack.clone(),
                     content_mask: deferred_draw.content_mask,
+                    is_inert: deferred_draw.is_inert,
                     rem_size: deferred_draw.rem_size,
                     priority: deferred_draw.priority,
                     element: None,
@@ -4871,6 +4884,9 @@ impl Window {
     /// during the paint phase of element drawing.
     pub fn set_cursor_style(&mut self, style: CursorStyle, hitbox: &Hitbox) {
         self.invalidator.debug_assert_paint();
+        if self.is_inert {
+            return;
+        }
         self.next_frame.cursor_styles.push(CursorStyleRequest {
             hitbox_id: Some(hitbox.id),
             style,
@@ -4883,6 +4899,9 @@ impl Window {
     /// phase of element drawing.
     pub fn set_window_cursor_style(&mut self, style: CursorStyle) {
         self.invalidator.debug_assert_paint();
+        if self.is_inert {
+            return;
+        }
         self.next_frame.cursor_styles.push(CursorStyleRequest {
             hitbox_id: None,
             style,
@@ -4894,9 +4913,11 @@ impl Window {
     pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
-        self.next_frame
-            .tooltip_requests
-            .push(Some(TooltipRequest { id, tooltip }));
+        if !self.is_inert {
+            self.next_frame
+                .tooltip_requests
+                .push(Some(TooltipRequest { id, tooltip }));
+        }
         id
     }
 
@@ -5222,7 +5243,9 @@ impl Window {
         f: impl FnOnce(&mut Self) -> R,
     ) -> R {
         self.with_tab_group(index, |window| {
-            if let Some(focus_handle) = focus_handle {
+            if let Some(focus_handle) = focus_handle
+                && !window.is_inert
+            {
                 window.next_frame.tab_stops.insert(focus_handle);
             }
             f(window)
@@ -5265,6 +5288,7 @@ impl Window {
             element_id_stack: self.element_id_stack.clone(),
             text_style_stack: self.text_style_stack.clone(),
             content_mask,
+            is_inert: self.is_inert,
             rem_size: self.rem_size(),
             priority,
             element: Some(element),
@@ -6271,7 +6295,9 @@ impl Window {
             content_mask,
             behavior,
         };
-        self.next_frame.hitboxes.push(hitbox.clone());
+        if !self.is_inert {
+            self.next_frame.hitboxes.push(hitbox.clone());
+        }
         hitbox
     }
 
@@ -6280,9 +6306,11 @@ impl Window {
     /// This method should only be called as part of the paint phase of element drawing.
     pub fn insert_window_control_hitbox(&mut self, area: WindowControlArea, hitbox_id: HitboxId) {
         self.invalidator.debug_assert_paint();
-        self.next_frame
-            .window_control_hitboxes
-            .push((area, hitbox_id));
+        if !self.is_inert {
+            self.next_frame
+                .window_control_hitboxes
+                .push((area, hitbox_id));
+        }
     }
 
     #[inline]
@@ -6429,7 +6457,7 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
-        if focus_handle.is_focused(self) {
+        if focus_handle.is_focused(self) && !self.is_inert {
             let cx = self.to_async(cx);
             self.next_frame.input_handlers.push(Some(
                 PlatformInputHandler::new(cx, Box::new(input_handler)).with_focus(focus_handle.id),
@@ -6489,6 +6517,9 @@ impl Window {
         mut listener: impl FnMut(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
         self.invalidator.debug_assert_paint();
+        if self.is_inert {
+            return;
+        }
 
         self.next_frame.mouse_listeners.push(Some(Box::new(
             move |event: &dyn Any, phase: DispatchPhase, window: &mut Window, cx: &mut App| {
@@ -6512,6 +6543,9 @@ impl Window {
         listener: impl Fn(&Event, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
         self.invalidator.debug_assert_paint();
+        if self.is_inert {
+            return;
+        }
 
         self.next_frame.dispatch_tree.on_key_event(Rc::new(
             move |event: &dyn Any, phase, window: &mut Window, cx: &mut App| {
@@ -6533,6 +6567,9 @@ impl Window {
         listener: impl Fn(&ModifiersChangedEvent, &mut Window, &mut App) + 'static,
     ) {
         self.invalidator.debug_assert_paint();
+        if self.is_inert {
+            return;
+        }
 
         self.next_frame.dispatch_tree.on_modifiers_changed(Rc::new(
             move |event: &ModifiersChangedEvent, window: &mut Window, cx: &mut App| {
@@ -7803,6 +7840,9 @@ impl Window {
         listener: impl Fn(&dyn Any, DispatchPhase, &mut Window, &mut App) + 'static,
     ) {
         self.invalidator.debug_assert_paint();
+        if self.is_inert {
+            return;
+        }
 
         self.next_frame
             .dispatch_tree
@@ -7825,7 +7865,7 @@ impl Window {
     ) {
         self.invalidator.debug_assert_paint();
 
-        if condition {
+        if condition && !self.is_inert {
             self.next_frame
                 .dispatch_tree
                 .on_action(action_type, Rc::new(listener));
