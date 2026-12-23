@@ -1427,13 +1427,13 @@ impl WindowGlyphCache {
         if !Bounds::new(origin, size).intersects(&mask) {
             return Ok(None);
         }
-        let tile = sprite_atlas
-            .get_or_insert_with(params.clone().into(), &mut || {
-                let (size, bytes) =
-                    text_system.rasterize_glyph_with_bounds(&params, raster_bounds)?;
-                Ok(Some((size, Cow::Owned(bytes))))
-            })?
-            .context("missing atlas tile for glyph")?;
+        let Some(tile) = sprite_atlas.get_or_insert_with(params.clone().into(), &mut || {
+            let (size, bytes) = text_system.rasterize_glyph_with_bounds(&params, raster_bounds)?;
+            Ok(Some((size, Cow::Owned(bytes))))
+        })?
+        else {
+            return Ok(None);
+        };
         entry.tile = Some(tile);
         Ok(Some((
             Bounds::new(origin, tile.bounds.size.map(Into::into)),
@@ -5894,18 +5894,20 @@ impl Window {
             image_id: data.id,
             frame_index,
         };
-        let tile = self
-            .sprite_atlas
-            .get_or_insert_with(AtlasKey::from(params), &mut || {
-                Ok(Some((
-                    data.size(frame_index),
-                    Cow::Borrowed(
-                        data.as_bytes(frame_index)
-                            .expect("It's the caller's job to pass a valid frame index"),
-                    ),
-                )))
-            })?
-            .expect("Callback above only returns Some");
+        let Some(tile) =
+            self.sprite_atlas
+                .get_or_insert_with(AtlasKey::from(params), &mut || {
+                    Ok(Some((
+                        data.size(frame_index),
+                        Cow::Borrowed(
+                            data.as_bytes(frame_index)
+                                .expect("It's the caller's job to pass a valid frame index"),
+                        ),
+                    )))
+                })?
+        else {
+            return Ok(());
+        };
 
         let key = ImageTileKey::Frame(params);
         self.next_frame.painted_images.push(key);

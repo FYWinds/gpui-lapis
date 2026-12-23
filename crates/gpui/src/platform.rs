@@ -1991,6 +1991,9 @@ impl From<RenderImageParams> for AtlasKey {
 
 #[expect(missing_docs)]
 pub trait PlatformAtlas {
+    /// Returns `None` if the builder does, or while the graphics device is lost: callers then
+    /// paint nothing, and everything is painted again when there is a device.
+    ///
     /// The builder runs with the atlas locked and must not re-enter the same atlas.
     fn get_or_insert_with<'a>(
         &self,
