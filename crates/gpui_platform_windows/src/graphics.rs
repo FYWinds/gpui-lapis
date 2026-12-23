@@ -5,6 +5,8 @@ use gpui::{
     CustomShader, DevicePixels, GpuSpecs, PlatformAtlas, ProbeId, Scene, Size,
     WindowBackgroundAppearance,
 };
+#[cfg(feature = "d3d11")]
+pub(crate) use gpui_renderer_d3d11::{DeviceEvent, FrameReadiness};
 use windows::Win32::Foundation::HWND;
 
 pub(crate) const WINDOWING_REQUIRES_D3D11: &str = "Windows windowing requires the `d3d11` feature";
@@ -17,15 +19,32 @@ pub(crate) use gpui_renderer_d3d11::D3D11Session as GraphicsSession;
 pub(crate) enum GraphicsSession {}
 
 #[cfg(not(feature = "d3d11"))]
-impl GraphicsSession {
-    pub(crate) fn new(_disable_direct_composition: bool) -> Result<Self> {
-        anyhow::bail!(WINDOWING_REQUIRES_D3D11)
-    }
+#[allow(dead_code, reason = "without a renderer there is no device")]
+pub(crate) enum DeviceEvent {
+    Changed,
+    Repaint,
+}
 
-    pub(crate) fn device_monitor(
-        &self,
-        _on_recovered: impl Fn(&Self) + Send + 'static,
-    ) -> fn() -> Result<()> {
+#[cfg(not(feature = "d3d11"))]
+#[allow(dead_code, reason = "without a renderer no window draws")]
+pub(crate) enum FrameReadiness {
+    Ready,
+    Recreated,
+    Unavailable,
+}
+
+/// Fails only if the app was built without a renderer. A device that can't be
+/// created now is created later.
+pub(crate) fn start_session(_disable_direct_composition: bool) -> Result<GraphicsSession> {
+    cfg_select! {
+        feature = "d3d11" => Ok(GraphicsSession::new(_disable_direct_composition)),
+        _ => anyhow::bail!(WINDOWING_REQUIRES_D3D11),
+    }
+}
+
+#[cfg(not(feature = "d3d11"))]
+impl GraphicsSession {
+    pub(crate) fn device_monitor(&self, _report: impl Fn(DeviceEvent) + Send + 'static) -> fn() {
         match *self {}
     }
 
@@ -51,46 +70,46 @@ impl WindowGraphics {
         }
     }
 
-    pub(crate) fn create_renderer(&self, _hwnd: HWND) -> Result<GraphicsRenderer> {
+    pub(crate) fn create_renderer(&self, _hwnd: HWND) -> GraphicsRenderer {
         match *self {
             #[cfg(feature = "d3d11")]
             Self::D3D11(ref session) => {
                 let params = crate::direct_write::system_font_rendering_params();
-                Ok(GraphicsRenderer::D3D11(
-                    session.create_renderer(_hwnd, params.into())?,
-                ))
+                GraphicsRenderer::D3D11(session.create_renderer(_hwnd, params.into()))
             }
             #[cfg(not(feature = "d3d11"))]
             Self::D3D11(ref session) => match *session {},
             #[cfg(test)]
-            Self::Unrendered => Ok(GraphicsRenderer::Unrendered),
+            Self::Unrendered => GraphicsRenderer::Unrendered,
         }
     }
 }
 
 pub(crate) enum GraphicsRenderer {
     #[cfg(feature = "d3d11")]
-    D3D11(gpui_renderer_d3d11::D3D11Renderer),
+    D3D11(gpui_renderer_d3d11::D3D11WindowRenderer),
     #[cfg(test)]
     Unrendered,
 }
 
 impl GraphicsRenderer {
-    #[cfg(feature = "d3d11")]
-    pub(crate) fn recover(&mut self, session: &GraphicsSession) -> Option<Result<()>> {
-        match self {
-            Self::D3D11(renderer) => Some(session.recover_renderer(renderer)),
+    /// Lets go of a device that was lost or replaced.
+    pub(crate) fn follow_devices(&mut self, _visible: bool) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.follow_devices(_visible),
             #[cfg(test)]
-            Self::Unrendered => None,
+            Self::Unrendered => {}
         }
     }
 
-    pub(crate) fn mark_drawable(&mut self) {
+    /// Has to be called before a frame is painted.
+    pub(crate) fn prepare_frame(&mut self) -> FrameReadiness {
         match *self {
             #[cfg(feature = "d3d11")]
-            Self::D3D11(ref mut renderer) => renderer.mark_drawable(),
+            Self::D3D11(ref mut renderer) => renderer.prepare_frame(),
             #[cfg(test)]
-            Self::Unrendered => {}
+            Self::Unrendered => FrameReadiness::Ready,
         }
     }
 
@@ -180,7 +199,7 @@ impl GraphicsRenderer {
     pub(crate) fn gpu_specs(&self) -> Option<GpuSpecs> {
         match *self {
             #[cfg(feature = "d3d11")]
-            Self::D3D11(ref renderer) => gpui_util::ResultExt::log_err(renderer.gpu_specs()),
+            Self::D3D11(ref renderer) => gpui_util::ResultExt::log_err(renderer.gpu_specs()?),
             #[cfg(test)]
             Self::Unrendered => None,
         }

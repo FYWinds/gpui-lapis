@@ -33,17 +33,23 @@ fn is_dedicated_size(size: Size<DevicePixels>) -> bool {
     size.width.0 > DEDICATED_TEXTURE_THRESHOLD || size.height.0 > DEDICATED_TEXTURE_THRESHOLD
 }
 
+/// Holds nothing while the graphics device is lost.
 pub(crate) struct DirectXAtlas {
     state: Mutex<AtlasState<DirectXAtlasTextures>>,
     glyphs_invalidated: AtlasInvalidationFlag,
 }
 
+#[derive(Default)]
 struct DirectXAtlasTextures {
-    device: ID3D11Device,
-    device_context: ID3D11DeviceContext,
+    device: Option<AtlasDevice>,
     monochrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     polychrome_textures: AtlasTextureList<DirectXAtlasTexture>,
     subpixel_textures: AtlasTextureList<DirectXAtlasTexture>,
+}
+
+struct AtlasDevice {
+    device: ID3D11Device,
+    device_context: ID3D11DeviceContext,
 }
 
 struct DirectXAtlasTexture {
@@ -58,22 +64,18 @@ struct DirectXAtlasTexture {
     live_atlas_keys: u32,
 }
 
-impl DirectXAtlas {
-    pub(crate) fn new(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Self {
-        let state = AtlasState::new(DirectXAtlasTextures {
-            device: device.clone(),
-            device_context: device_context.clone(),
-            monochrome_textures: Default::default(),
-            polychrome_textures: Default::default(),
-            subpixel_textures: Default::default(),
-        });
+impl Default for DirectXAtlas {
+    fn default() -> Self {
+        let state = AtlasState::<DirectXAtlasTextures>::default();
         let glyphs_invalidated = state.glyphs_invalidated_flag();
-        DirectXAtlas {
+        Self {
             state: Mutex::new(state),
             glyphs_invalidated,
         }
     }
+}
 
+impl DirectXAtlas {
     /// Returns the view backing `id`, or `None` once every tile in it has been
     /// removed. A scene can still reference such a texture when a cached view
     /// replays a paint from before the image was dropped, so callers must skip
@@ -87,17 +89,25 @@ impl DirectXAtlas {
         Some(texture.view.clone())
     }
 
-    pub(crate) fn handle_device_lost(
-        &self,
-        device: &ID3D11Device,
-        device_context: &ID3D11DeviceContext,
-    ) {
+    /// Drops everything and goes on with `device`.
+    pub(crate) fn set_device(&self, device: &ID3D11Device, device_context: &ID3D11DeviceContext) {
+        self.reset(Some(AtlasDevice {
+            device: device.clone(),
+            device_context: device_context.clone(),
+        }));
+    }
+
+    /// Drops everything. Nothing can be inserted until there is a device again.
+    pub(crate) fn release_device(&self) {
+        self.reset(None);
+    }
+
+    fn reset(&self, device: Option<AtlasDevice>) {
         self.state.lock().clear(|textures| {
-            textures.device = device.clone();
-            textures.device_context = device_context.clone();
-            textures.monochrome_textures = AtlasTextureList::default();
-            textures.polychrome_textures = AtlasTextureList::default();
-            textures.subpixel_textures = AtlasTextureList::default();
+            *textures = DirectXAtlasTextures {
+                device,
+                ..DirectXAtlasTextures::default()
+            };
         });
     }
 }
@@ -110,7 +120,16 @@ impl PlatformAtlas for DirectXAtlas {
             Option<(Size<DevicePixels>, std::borrow::Cow<'a, [u8]>)>,
         >,
     ) -> anyhow::Result<Option<AtlasTile>> {
-        self.state.lock().get_or_insert_with(key, build)
+        let mut state = self.state.lock();
+        if state.backend.device.is_none() {
+            return Ok(None);
+        }
+        let tile = state.get_or_insert_with(key, build);
+        // The device can also be lost on the way.
+        if tile.is_err() && state.backend.is_lost() {
+            return Ok(None);
+        }
+        tile
     }
 
     fn remove(&self, key: &AtlasKey) {
@@ -144,7 +163,11 @@ impl AtlasBackend for DirectXAtlasTextures {
         let texture = self
             .texture(tile.texture_id)
             .ok_or_else(|| anyhow::anyhow!("allocated tile refers to a missing texture"))?;
-        texture.upload(&self.device_context, tile.bounds, bytes);
+        let device = self
+            .device
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("the graphics device is lost"))?;
+        texture.upload(&device.device_context, tile.bounds, bytes);
         Ok(tile)
     }
 
@@ -179,6 +202,13 @@ impl AtlasBackend for DirectXAtlasTextures {
 }
 
 impl DirectXAtlasTextures {
+    fn is_lost(&self) -> bool {
+        self.device.as_ref().is_none_or(|device| {
+            // SAFETY: a device can be asked at any time.
+            unsafe { device.device.GetDeviceRemovedReason() }.is_err()
+        })
+    }
+
     fn allocate(
         &mut self,
         size: Size<DevicePixels>,
@@ -261,11 +291,12 @@ impl DirectXAtlasTextures {
             CPUAccessFlags: 0,
             MiscFlags: 0,
         };
+        let device = &self.device.as_ref()?.device;
         let mut texture: Option<ID3D11Texture2D> = None;
         unsafe {
             // This only returns None if the device is lost, which we will recreate later.
             // So it's ok to return None here.
-            self.device
+            device
                 .CreateTexture2D(&texture_desc, None, Some(&mut texture))
                 .ok()?;
         }
@@ -279,7 +310,7 @@ impl DirectXAtlasTextures {
         let index = texture_list.free_list.pop();
         let view = unsafe {
             let mut view = None;
-            self.device
+            device
                 .CreateShaderResourceView(&texture, None, Some(&mut view))
                 .ok()?;
             [view]
@@ -432,10 +463,12 @@ mod tests {
             )
         }
         .expect("failed to create a WARP Direct3D 11 device");
-        DirectXAtlas::new(
+        let atlas = DirectXAtlas::default();
+        atlas.set_device(
             &device.expect("D3D11CreateDevice returned no device"),
             &device_context.expect("D3D11CreateDevice returned no device context"),
-        )
+        );
+        atlas
     }
 
     fn make_image_key(image_id: usize) -> AtlasKey {
@@ -478,5 +511,31 @@ mod tests {
         atlas.remove(&wide_key);
         assert!(atlas.get_texture_view(wide_tile.texture_id).is_none());
         assert!(atlas.get_texture_view(small_tile.texture_id).is_some());
+    }
+
+    #[test]
+    fn a_lost_device_takes_no_tiles_and_the_next_one_starts_empty() {
+        let atlas = create_atlas();
+        let size = Size {
+            width: DevicePixels(32),
+            height: DevicePixels(32),
+        };
+        let tile = insert_tile(&atlas, make_image_key(1), size);
+        atlas.take_glyphs_invalidated();
+
+        atlas.release_device();
+        assert!(atlas.take_glyphs_invalidated());
+        assert!(atlas.get_texture_view(tile.texture_id).is_none());
+        let refused = atlas.get_or_insert_with(make_image_key(1), &mut || {
+            panic!("nothing should be rasterized for a lost device")
+        });
+        assert!(matches!(refused, Ok(None)));
+
+        let device = create_atlas();
+        let state = device.state.lock();
+        let device = state.backend.device.as_ref().expect("a device");
+        atlas.set_device(&device.device, &device.device_context);
+        let tile = insert_tile(&atlas, make_image_key(1), size);
+        assert!(atlas.get_texture_view(tile.texture_id).is_some());
     }
 }

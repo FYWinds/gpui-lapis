@@ -178,12 +178,9 @@ struct WindowsWindowState {
 
     renderer: RefCell<GraphicsRenderer>,
     /// Set when the next `draw_window` call must be treated as a forced
-    /// render. Used after a GPU device-lost recovery, where the next frame
-    /// must both re-enable drawing (via `mark_drawable`) and bypass the GPUI
-    /// view cache (which would otherwise replay stale atlas tile references
-    /// from the previous frame),
-    /// and when a forced render was requested while another draw was in
-    /// progress and had to be deferred.
+    /// render: some time after a GPU device was recovered, and when a forced
+    /// render was requested while another draw was in progress and had to be
+    /// deferred.
     force_render_pending: Cell<bool>,
 
     click_state: ClickState,
@@ -235,7 +232,7 @@ impl WindowsWindowState {
             monitor_dpi / USER_DEFAULT_SCREEN_DPI as f32
         };
         let restore_from_minimized = None;
-        let renderer = graphics.create_renderer(hwnd)?;
+        let renderer = graphics.create_renderer(hwnd);
         let callbacks = Callbacks::default();
         let input_handler = None;
         let pending_surrogate = None;

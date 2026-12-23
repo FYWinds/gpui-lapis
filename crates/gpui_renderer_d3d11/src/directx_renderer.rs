@@ -1,19 +1,11 @@
-use std::{
-    ops::Range,
-    slice,
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
-};
+use std::{ops::Range, slice, sync::Arc};
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, GpuSpecs, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
-    PathPaint, PathTile, PlatformAtlas, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow,
-    Size, SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
+    AtlasTextureId, DevicePixels, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
+    PathPaint, PathTile, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow, Size,
+    SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
-use gpui_util::ResultExt;
 #[cfg(any(test, feature = "headless-renderer"))]
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CPU_ACCESS_READ, D3D11_MAP_READ, D3D11_MAPPED_SUBRESOURCE, D3D11_USAGE_STAGING,
@@ -53,10 +45,9 @@ use windows::{
                     DXGI_ALPHA_MODE_IGNORE, DXGI_ALPHA_MODE_PREMULTIPLIED, DXGI_FORMAT,
                     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_D32_FLOAT, DXGI_SAMPLE_DESC,
                 },
-                DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH,
-                DXGI_SWAP_CHAIN_DESC1, DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIAdapter1, IDXGIDevice, IDXGIFactory6,
-                IDXGISwapChain1,
+                DXGI_PRESENT, DXGI_SCALING_NONE, DXGI_SCALING_STRETCH, DXGI_SWAP_CHAIN_DESC1,
+                DXGI_SWAP_CHAIN_FLAG, DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                DXGI_USAGE_RENDER_TARGET_OUTPUT, IDXGIDevice, IDXGIFactory6, IDXGISwapChain1,
             },
         },
     },
@@ -65,7 +56,7 @@ use windows::{
 
 use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
-use crate::directx_devices::{DirectXDevices, try_to_recover_from_device_lost};
+use crate::directx_devices::DirectXDevices;
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
 pub use effects::compile_shader;
 use effects::{EffectRenderer, OpaqueQuads};
@@ -77,7 +68,7 @@ const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
 
 /// Where a renderer's frames go.
 #[derive(Clone, Copy)]
-enum RenderTargetKind {
+pub(crate) enum RenderTargetKind {
     /// A swap chain presented to a window, through DirectComposition unless
     /// `disable_direct_composition` is set.
     Window {
@@ -101,29 +92,26 @@ impl RenderTargetKind {
     }
 }
 
-/// Renders GPUI scenes into a window using Direct3D 11.
-pub struct D3D11Renderer {
+/// Renders GPUI scenes using Direct3D 11, until its device is lost.
+pub(crate) struct D3D11Renderer {
     target: RenderTargetKind,
     atlas: Arc<DirectXAtlas>,
     devices: Option<DirectXRendererDevices>,
     resources: Option<DirectXResources>,
     globals: DirectXGlobalElements,
     pipelines: DirectXRenderPipelines,
+    /// Created with the first frame presented, so that the window shows what
+    /// it did before until then.
     direct_composition: Option<DirectComposition>,
+    /// What `direct_composition` takes the place of.
+    replaced_composition: Option<DirectComposition>,
     effects: EffectRenderer,
     /// The viewport of the pass being drawn, with the current depth range.
     pass_viewport: D3D11_VIEWPORT,
     font_rendering_params: FontRenderingParams,
-    invalidate_devices: Arc<AtomicBool>,
 
     width: u32,
     height: u32,
-
-    /// Whether we want to skip drwaing due to device lost events.
-    ///
-    /// In that case we want to discard the first frame that we draw as we got reset in the middle of a frame
-    /// meaning we lost all the allocated gpu textures and scene resources.
-    skip_draws: bool,
 }
 
 /// What a pass draws into: the window's back buffer or a pooled texture.
@@ -153,7 +141,6 @@ impl PassTarget {
 /// Direct3D objects
 #[derive(Clone)]
 pub(crate) struct DirectXRendererDevices {
-    pub(crate) adapter: IDXGIAdapter1,
     pub(crate) dxgi_factory: IDXGIFactory6,
     pub(crate) device: ID3D11Device,
     pub(crate) device_context: ID3D11DeviceContext,
@@ -209,7 +196,7 @@ impl Drop for Annotation<'_> {
     }
 }
 
-struct DirectComposition {
+pub(crate) struct DirectComposition {
     comp_device: IDCompositionDevice,
     comp_target: IDCompositionTarget,
     comp_visual: IDCompositionVisual,
@@ -221,10 +208,10 @@ impl DirectXRendererDevices {
         disable_direct_composition: bool,
     ) -> Result<Self> {
         let DirectXDevices {
-            adapter,
             dxgi_factory,
             device,
             device_context,
+            ..
         } = directx_devices;
         let dxgi_device = if disable_direct_composition {
             None
@@ -235,7 +222,6 @@ impl DirectXRendererDevices {
         let device_context1 = device_context.cast().ok();
 
         Ok(Self {
-            adapter: adapter.clone(),
             dxgi_factory: dxgi_factory.clone(),
             device: device.clone(),
             device_context: device_context.clone(),
@@ -247,62 +233,27 @@ impl DirectXRendererDevices {
 }
 
 impl D3D11Renderer {
+    /// Creates a renderer with a target of one pixel. `atlas` starts over with
+    /// the renderer's device.
     pub(crate) fn new(
-        hwnd: HWND,
-        directx_devices: &DirectXDevices,
-        disable_direct_composition: bool,
-        font_rendering_params: FontRenderingParams,
-        invalidate_devices: Arc<AtomicBool>,
-    ) -> Result<Self> {
-        if disable_direct_composition {
-            log::info!("Direct Composition is disabled.");
-        }
-        Self::with_target(
-            RenderTargetKind::Window {
-                hwnd,
-                disable_direct_composition,
-            },
-            directx_devices,
-            font_rendering_params,
-            invalidate_devices,
-        )
-    }
-
-    /// Creates a renderer that draws into an offscreen texture instead of a window.
-    #[cfg(any(test, feature = "headless-renderer"))]
-    pub(crate) fn new_offscreen(
-        directx_devices: &DirectXDevices,
-        font_rendering_params: FontRenderingParams,
-    ) -> Result<Self> {
-        Self::with_target(
-            RenderTargetKind::Offscreen,
-            directx_devices,
-            font_rendering_params,
-            Arc::new(AtomicBool::new(false)),
-        )
-    }
-
-    fn with_target(
         target: RenderTargetKind,
         directx_devices: &DirectXDevices,
         font_rendering_params: FontRenderingParams,
-        invalidate_devices: Arc<AtomicBool>,
+        atlas: Arc<DirectXAtlas>,
     ) -> Result<Self> {
         let devices =
             DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
                 .context("Creating DirectX devices")?;
-        let atlas = Arc::new(DirectXAtlas::new(&devices.device, &devices.device_context));
-
         let resources =
             DirectXResources::new(&devices, 1, 1, target).context("Creating DirectX resources")?;
         let globals = DirectXGlobalElements::new(&devices.device)
             .context("Creating DirectX global elements")?;
         let pipelines = DirectXRenderPipelines::new(&devices.device)
             .context("Creating DirectX render pipelines")?;
-        let direct_composition = create_direct_composition(&devices, &resources, target)?;
         let effects =
             EffectRenderer::new(&devices.device).context("Creating the effect renderer")?;
         let pass_viewport = resources.viewport;
+        atlas.set_device(&devices.device, &devices.device_context);
 
         Ok(Self {
             target,
@@ -311,19 +262,59 @@ impl D3D11Renderer {
             resources: Some(resources),
             globals,
             pipelines,
-            direct_composition,
+            direct_composition: None,
+            replaced_composition: None,
             effects,
             pass_viewport,
             font_rendering_params,
-            invalidate_devices,
             width: 1,
             height: 1,
-            skip_draws: false,
         })
     }
 
+    /// Creates a renderer that draws into an offscreen texture instead of a window.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub(crate) fn new_offscreen(
+        directx_devices: &DirectXDevices,
+        font_rendering_params: FontRenderingParams,
+    ) -> Result<Self> {
+        Self::new(
+            RenderTargetKind::Offscreen,
+            directx_devices,
+            font_rendering_params,
+            Arc::new(DirectXAtlas::default()),
+        )
+    }
+
+    /// Keeps `composition` in the window until this renderer has presented.
+    pub(crate) fn replace_when_presented(&mut self, composition: Option<DirectComposition>) {
+        self.replaced_composition = composition;
+    }
+
+    /// Lets go of the device, except for what the window shows, which is returned.
+    pub(crate) fn release(&mut self) -> Option<DirectComposition> {
+        // A driver can crash on the commands of a device it has lost.
+        if self.check_device().is_ok()
+            && let Some(devices) = &self.devices
+        {
+            let context = &devices.device_context;
+            // SAFETY: targets can be unbound and a context flushed at any time.
+            // The swap chain is only destroyed once nothing is bound or queued.
+            unsafe {
+                context.OMSetRenderTargets(None, None);
+                self.resources = None;
+                context.Flush();
+            }
+        }
+        self.resources = None;
+        self.direct_composition
+            .take()
+            .or_else(|| self.replaced_composition.take())
+    }
+
     /// Returns the atlas used to store sprites for this renderer.
-    pub fn sprite_atlas(&self) -> Arc<dyn PlatformAtlas> {
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub(crate) fn sprite_atlas(&self) -> Arc<dyn gpui::PlatformAtlas> {
         self.atlas.clone()
     }
 
@@ -344,12 +335,10 @@ impl D3D11Renderer {
         }
     }
 
-    /// Fails if the device was removed, which offscreen renderers don't recover from.
-    #[cfg(any(test, feature = "headless-renderer"))]
+    /// Fails if the device was lost.
     pub(crate) fn check_device(&self) -> Result<()> {
         let devices = self.devices.as_ref().context("devices missing")?;
-        unsafe { devices.device.GetDeviceRemovedReason() }
-            .context("DirectX device was lost during headless rendering")
+        unsafe { devices.device.GetDeviceRemovedReason() }.context("DirectX device was lost")
     }
 
     #[cfg(test)]
@@ -441,103 +430,37 @@ impl D3D11Renderer {
         Some(())
     }
 
-    #[inline]
-    fn present(&mut self) -> Result<()> {
-        let swap_chain = self
-            .resources
-            .as_ref()
-            .context("resources missing")?
+    /// Shows the frame rendered last in the window.
+    pub(crate) fn present(&mut self) -> Result<()> {
+        let resources = self.resources.as_ref().context("resources missing")?;
+        let swap_chain = resources
             .swap_chain
             .as_ref()
             .context("offscreen renderers have no swap chain to present")?;
         let result = unsafe { swap_chain.Present(0, DXGI_PRESENT(0)) };
-        result.ok().context("Presenting swap chain failed")
-    }
+        result.ok().context("Presenting swap chain failed")?;
 
-    pub(crate) fn handle_device_lost(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        try_to_recover_from_device_lost(|| {
-            self.handle_device_lost_impl(directx_devices)
-                .context("D3D11Renderer handling device lost")
-        })
-    }
-
-    fn handle_device_lost_impl(&mut self, directx_devices: &DirectXDevices) -> Result<()> {
-        let target = self.target;
-
-        unsafe {
-            #[cfg(debug_assertions)]
-            if let Some(devices) = &self.devices {
-                report_live_objects(&devices.device)
-                    .context("Failed to report live objects after device lost")
-                    .log_err();
-            }
-
-            self.resources.take();
-            if let Some(devices) = &self.devices {
-                devices.device_context.OMSetRenderTargets(None, None);
-                devices.device_context.ClearState();
-                devices.device_context.Flush();
-                #[cfg(debug_assertions)]
-                report_live_objects(&devices.device)
-                    .context("Failed to report live objects after device lost")
-                    .log_err();
-            }
-
-            self.direct_composition.take();
-            self.devices.take();
+        if self.direct_composition.is_none() && self.target.uses_direct_composition() {
+            // A window can only have one composition target.
+            self.replaced_composition = None;
+            let devices = self.devices.as_ref().context("devices missing")?;
+            self.direct_composition = create_direct_composition(devices, resources, self.target)?;
         }
-
-        let devices =
-            DirectXRendererDevices::new(directx_devices, !target.uses_direct_composition())
-                .context("Recreating DirectX devices")?;
-        let resources = DirectXResources::new(&devices, self.width, self.height, target)
-            .context("Creating DirectX resources")?;
-        let globals = DirectXGlobalElements::new(&devices.device)
-            .context("Creating DirectXGlobalElements")?;
-        let pipelines = DirectXRenderPipelines::new(&devices.device)
-            .context("Creating DirectXRenderPipelines")?;
-
-        let direct_composition = create_direct_composition(&devices, &resources, target)?;
-        let effects =
-            EffectRenderer::new(&devices.device).context("Recreating the effect renderer")?;
-
-        self.atlas
-            .handle_device_lost(&devices.device, &devices.device_context);
-
-        unsafe {
-            devices.device_context.OMSetRenderTargets(
-                Some(slice::from_ref(&resources.render_target_view)),
-                resources.depth_stencil_view.as_ref(),
-            );
-        }
-        self.devices = Some(devices);
-        self.resources = Some(resources);
-        self.globals = globals;
-        self.pipelines = pipelines;
-        self.direct_composition = direct_composition;
-        self.effects = effects;
-        self.skip_draws = true;
         Ok(())
     }
 
-    /// Renders and presents a scene unless drawing is paused after device recovery.
-    pub fn draw(
+    /// Renders a scene for a window, without presenting it.
+    pub(crate) fn render_window(
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
-        if self.skip_draws {
-            // skip drawing this frame, we just recovered from a device lost event
-            // and so likely do not have the textures anymore that are required for drawing
-            return Ok(());
-        }
-        self.render(scene, clear_color(background_appearance))?;
-        self.present()
+        self.render(scene, clear_color(background_appearance))
     }
 
     /// Clear the render target to `clear_color` and encode every
     /// primitive batch of `scene` into it, without presenting. Shared by
-    /// [`draw`](Self::draw) (which then presents) and
+    /// [`render_window`](Self::render_window) (which is then presented) and
     /// [`render_to_image`](Self::render_to_image) (which reads the target back
     /// instead), so the two cannot drift.
     pub(crate) fn render(&mut self, scene: &Scene, clear_color: [f32; 4]) -> Result<()> {
@@ -662,18 +585,11 @@ impl D3D11Renderer {
     /// the existing render target, copies it into a `D3D11_USAGE_STAGING`
     /// texture, and reads back its BGRA pixels.
     #[cfg(feature = "test-support")]
-    pub fn render_to_image(
+    pub(crate) fn render_to_image(
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<gpui::BgraImage> {
-        // A pending device-lost recovery (`skip_draws`) leaves the atlas holding
-        // tile references from the previous device; drawing before the forced
-        // re-render rebuilds them panics in `DirectXAtlasTextures::texture`.
-        anyhow::ensure!(
-            !self.skip_draws,
-            "render_to_image unavailable while recovering from a lost device"
-        );
         self.render(scene, clear_color(background_appearance))?;
         self.read_render_target(background_appearance)
     }
@@ -793,15 +709,7 @@ impl D3D11Renderer {
         )
     }
 
-    /// Resizes the render target, requesting device recovery if the resize fails.
-    pub fn resize(&mut self, new_size: Size<DevicePixels>) {
-        if let Err(error) = self.try_resize(new_size) {
-            log::error!("Failed to resize renderer, invalidating devices: {error}");
-            // The vsync thread must recreate the devices because the window lost its render target.
-            self.invalidate_devices.store(true, Ordering::Release);
-        }
-    }
-
+    /// Resizes the render target. If that fails, the renderer can't draw any more.
     pub(crate) fn try_resize(&mut self, new_size: Size<DevicePixels>) -> Result<()> {
         let width = new_size.width.0.max(1) as u32;
         let height = new_size.height.0.max(1) as u32;
@@ -1082,46 +990,6 @@ impl D3D11Renderer {
             return Ok(());
         }
         Ok(())
-    }
-
-    /// Returns the specifications of the GPU used by this renderer.
-    pub fn gpu_specs(&self) -> Result<GpuSpecs> {
-        let devices = self.devices.as_ref().context("devices missing")?;
-        let desc = unsafe { devices.adapter.GetDesc1() }?;
-        let is_software_emulated = (desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32) != 0;
-        let device_name = String::from_utf16_lossy(&desc.Description)
-            .trim_matches(char::from(0))
-            .to_string();
-        let driver_name = match desc.VendorId {
-            0x10DE => "NVIDIA Corporation".to_string(),
-            0x1002 => "AMD Corporation".to_string(),
-            0x8086 => "Intel Corporation".to_string(),
-            id => format!("Unknown Vendor (ID: {:#X})", id),
-        };
-        let driver_version = unsafe { devices.adapter.CheckInterfaceSupport(&IDXGIDevice::IID) }
-            .map(|version| {
-                format!(
-                    "{}.{}.{}.{}",
-                    version >> 48,
-                    (version >> 32) & 0xFFFF,
-                    (version >> 16) & 0xFFFF,
-                    version & 0xFFFF
-                )
-            })
-            .context("Failed to get gpu driver info")
-            .log_err()
-            .unwrap_or("Unknown Driver".to_string());
-        Ok(GpuSpecs {
-            is_software_emulated,
-            device_name,
-            driver_name,
-            driver_info: driver_version,
-        })
-    }
-
-    /// Resumes drawing after the scene has been rebuilt with the recovered device.
-    pub fn mark_drawable(&mut self) {
-        self.skip_draws = false;
     }
 }
 

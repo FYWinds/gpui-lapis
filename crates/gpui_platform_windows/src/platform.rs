@@ -41,11 +41,11 @@ use crate::dialog::{self, DialogOwner};
 use crate::direct_write::DirectWriteTextSystem;
 use crate::dispatcher::ForegroundQueue;
 use crate::display::WindowsDisplay;
-use crate::graphics::{GraphicsSession, WINDOWING_REQUIRES_D3D11, WindowGraphics};
+use crate::graphics::{DeviceEvent, WINDOWING_REQUIRES_D3D11, WindowGraphics, start_session};
 use crate::keyboard::WindowsKeyboardLayout;
 use crate::messages::{
     WM_GPUI_CURSOR_STYLE_CHANGED, WM_GPUI_DOCK_MENU_ACTION, WM_GPUI_FORCE_UPDATE_WINDOW,
-    WM_GPUI_GPU_DEVICE_LOST, WM_GPUI_KEYBOARD_LAYOUT_CHANGED,
+    WM_GPUI_GPU_DEVICE_CHANGED, WM_GPUI_KEYBOARD_LAYOUT_CHANGED,
     WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD,
 };
 use crate::system_notifications::SystemNotificationState;
@@ -317,12 +317,12 @@ impl WindowsPlatform {
         self.inner.state.graphics.borrow().is_some()
     }
 
-    /// Connects in the initial windowing mode, before the app finishes launching.
+    /// Connects in the initial windowing mode, before the app finishes launching. Starts headless if
+    /// this process can't show windows, for example when started over SSH.
     ///
     /// # Panics
     ///
-    /// Panics if graphics can't be initialized, since the app can't start. Starts headless if this
-    /// process can't show windows, for example when started over SSH.
+    /// Panics if the app was built without a renderer.
     fn connect_initially(&self) {
         #[cfg(test)]
         if matches!(
@@ -348,29 +348,24 @@ impl WindowsPlatform {
     }
 
     fn attach_gpu(&self) -> Result<()> {
-        let graphics = GraphicsSession::new(self.disable_direct_composition)?;
+        let graphics = start_session(self.disable_direct_composition)?;
         let platform_window: SafeHwnd = self.handle.into();
         let validation_number = WPARAM(self.inner.validation_number);
-        let device_monitor = graphics.device_monitor(move |recovered| {
-            // The UI thread must finish installing this borrowed snapshot before the
-            // monitor resumes. Posting the pointer instead would outlive the borrow.
+        let device_monitor = graphics.device_monitor(move |event| {
+            let message = match event {
+                DeviceEvent::Changed => WM_GPUI_GPU_DEVICE_CHANGED,
+                DeviceEvent::Repaint => WM_GPUI_FORCE_UPDATE_WINDOW,
+            };
+            // SAFETY: the message carries no pointers. The platform's window may be gone already.
             unsafe {
-                SendMessageW(
-                    platform_window.as_raw(),
-                    WM_GPUI_GPU_DEVICE_LOST,
-                    Some(validation_number),
-                    Some(LPARAM(std::ptr::from_ref(recovered) as isize)),
-                );
+                PostMessageW(
+                    Some(platform_window.as_raw()),
+                    message,
+                    validation_number,
+                    LPARAM(0),
+                )
             }
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            unsafe {
-                SendMessageW(
-                    platform_window.as_raw(),
-                    WM_GPUI_FORCE_UPDATE_WINDOW,
-                    Some(validation_number),
-                    None,
-                );
-            }
+            .log_err();
         });
         *self.inner.state.graphics.borrow_mut() = Some(WindowGraphics::D3D11(graphics));
         self.begin_vsync_thread(device_monitor);
@@ -387,7 +382,7 @@ impl WindowsPlatform {
         self.inner.state.graphics.borrow_mut().take();
     }
 
-    fn begin_vsync_thread(&self, mut device_monitor: impl FnMut() -> Result<()> + Send + 'static) {
+    fn begin_vsync_thread(&self, mut device_monitor: impl FnMut() + Send + 'static) {
         let stop = Arc::new(AtomicBool::new(false));
         *self.vsync_stop.borrow_mut() = Some(stop.clone());
         let all_windows = self.inner.windows.vsync_windows();
@@ -404,9 +399,7 @@ impl WindowsPlatform {
                     if stop.load(Ordering::Acquire) {
                         break;
                     }
-                    if let Err(err) = device_monitor() {
-                        panic!("Device lost: {err}");
-                    }
+                    device_monitor();
                     let Some(all_windows) = all_windows.upgrade() else {
                         break;
                     };
@@ -1101,11 +1094,9 @@ impl WindowsPlatformInner {
             WM_GPUI_CURSOR_STYLE_CHANGED
             | WM_GPUI_TASK_DISPATCHED_ON_MAIN_THREAD
             | WM_GPUI_DOCK_MENU_ACTION
+            | WM_GPUI_FORCE_UPDATE_WINDOW
+            | WM_GPUI_GPU_DEVICE_CHANGED
             | WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_gpui_events(msg, wparam, lparam),
-            #[cfg(feature = "d3d11")]
-            WM_GPUI_FORCE_UPDATE_WINDOW | WM_GPUI_GPU_DEVICE_LOST => {
-                self.handle_gpui_events(msg, wparam, lparam)
-            }
             WM_POWERBROADCAST => self.handle_power_broadcast(wparam, lparam),
             WM_DISPLAYCHANGE => self.handle_display_change(),
             WM_QUERYENDSESSION => Some(1),
@@ -1125,9 +1116,8 @@ impl WindowsPlatformInner {
             return None;
         }
         match message {
-            #[cfg(feature = "d3d11")]
-            WM_GPUI_FORCE_UPDATE_WINDOW => {
-                self.broadcast_recovery_message(message, lparam);
+            WM_GPUI_FORCE_UPDATE_WINDOW | WM_GPUI_GPU_DEVICE_CHANGED => {
+                self.tell_windows(message);
                 Some(0)
             }
             WM_GPUI_CURSOR_STYLE_CHANGED => {
@@ -1141,8 +1131,6 @@ impl WindowsPlatformInner {
             }
             WM_GPUI_DOCK_MENU_ACTION => self.handle_dock_action_event(lparam.0 as _),
             WM_GPUI_KEYBOARD_LAYOUT_CHANGED => self.handle_keyboard_layout_change(),
-            #[cfg(feature = "d3d11")]
-            WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
             _ => unreachable!(),
         }
     }
@@ -1297,33 +1285,16 @@ impl WindowsPlatformInner {
         Some(1)
     }
 
-    #[cfg(feature = "d3d11")]
-    fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
-        let graphics = unsafe { (lparam.0 as *const GraphicsSession).as_ref()? };
-        // A detached monitor can finish recovery after a new session has started.
-        if !matches!(
-            self.state.graphics.borrow().as_ref(),
-            Some(WindowGraphics::D3D11(active)) if active.same_session(graphics)
-        ) {
-            return Some(0);
-        }
-        self.state
-            .graphics
-            .replace(Some(WindowGraphics::D3D11(graphics.clone())));
-        self.broadcast_recovery_message(WM_GPUI_GPU_DEVICE_LOST, lparam);
-        Some(0)
-    }
-
-    #[cfg(feature = "d3d11")]
-    fn broadcast_recovery_message(&self, message: u32, lparam: LPARAM) {
+    /// Passes a message about the graphics device on to every window.
+    fn tell_windows(&self, message: u32) {
         self.windows.for_each_live_window(|hwnd| {
-            // SAFETY: The monitor keeps the recovery payload alive until synchronous dispatch returns.
+            // SAFETY: the message carries no pointers.
             unsafe {
                 SendMessageW(
                     hwnd,
                     message,
                     Some(WPARAM(self.validation_number)),
-                    Some(lparam),
+                    Some(LPARAM(0)),
                 )
             };
         });

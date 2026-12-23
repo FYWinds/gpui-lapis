@@ -18,14 +18,11 @@ use windows::{
 };
 
 use crate::display::WindowsDisplay;
-#[cfg(feature = "d3d11")]
-use crate::graphics::GraphicsSession;
+use crate::graphics::FrameReadiness;
 use crate::keyboard::{current_capslock, current_modifiers, parse_normal_key};
-#[cfg(feature = "d3d11")]
-use crate::messages::WM_GPUI_GPU_DEVICE_LOST;
 use crate::messages::{
-    WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_PRESENTABILITY_CHANGED,
-    WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG,
+    WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_GPU_DEVICE_CHANGED, WM_GPUI_KEYBOARD_LAYOUT_CHANGED,
+    WM_GPUI_PRESENTABILITY_CHANGED, WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG,
 };
 use crate::util::{HiLoWord, configure_dwm_dark_mode, logical_point, system_appearance};
 use crate::window::{
@@ -145,10 +142,9 @@ impl WindowsWindowInner {
             WM_GETOBJECT => self.handle_wm_getobject(wparam, lparam),
             WM_GPUI_PRESENTABILITY_CHANGED => self.handle_presentability_changed(wparam),
             WM_GPUI_FORCE_UPDATE_WINDOW
+            | WM_GPUI_GPU_DEVICE_CHANGED
             | WM_GPUI_SHOW_WINDOW_MENU
             | WM_GPUI_START_EXTERNAL_DRAG => self.handle_gpui_events(handle, msg, wparam, lparam),
-            #[cfg(feature = "d3d11")]
-            WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         }
     }
@@ -1502,9 +1498,18 @@ impl WindowsWindowInner {
             return None;
         }
         match message {
-            WM_GPUI_FORCE_UPDATE_WINDOW => self.draw_window(handle, true),
-            #[cfg(feature = "d3d11")]
-            WM_GPUI_GPU_DEVICE_LOST => self.handle_device_lost(lparam),
+            WM_GPUI_FORCE_UPDATE_WINDOW => {
+                // The next vsync has the window painted, if it can be seen.
+                self.state.force_render_pending.set(true);
+                Some(0)
+            }
+            WM_GPUI_GPU_DEVICE_CHANGED => {
+                // A window that is drawing right now follows before its next frame.
+                if let Ok(mut renderer) = self.state.renderer.try_borrow_mut() {
+                    renderer.follow_devices(is_window_presentable(handle));
+                }
+                Some(0)
+            }
             WM_GPUI_START_EXTERNAL_DRAG => self.handle_start_external_drag(handle),
             WM_GPUI_SHOW_WINDOW_MENU => {
                 self.show_system_menu(handle, lparam);
@@ -1589,28 +1594,6 @@ impl WindowsWindowInner {
         Some(0)
     }
 
-    #[cfg(feature = "d3d11")]
-    fn handle_device_lost(&self, lparam: LPARAM) -> Option<isize> {
-        if lparam.0 == 0 {
-            return None;
-        }
-        let graphics = lparam.0 as *const GraphicsSession;
-        // The sender keeps the graphics handle alive for the synchronous message.
-        let graphics = unsafe { &*graphics };
-        let Some(result) = self.state.renderer.borrow_mut().recover(graphics) else {
-            return Some(0);
-        };
-        if let Err(err) = result {
-            panic!("Device lost: {err}");
-        }
-        // Make sure the first `draw_window` after recovery (whether it comes
-        // from the forced WM_GPUI_FORCE_UPDATE_WINDOW or a stray WM_PAINT in
-        // between) is treated as a forced render so it both clears
-        // `skip_draws` and bypasses the view cache.
-        self.state.force_render_pending.set(true);
-        Some(0)
-    }
-
     fn handle_dm_pointer_hit_test(&self, wparam: WPARAM) -> Option<isize> {
         self.state.direct_manipulation.on_pointer_hit_test(wparam);
         None
@@ -1633,6 +1616,23 @@ impl WindowsWindowInner {
             unsafe { ValidateRect(Some(handle), None).ok().log_err() };
             return Some(0);
         };
+
+        let readiness = self.state.renderer.borrow_mut().prepare_frame();
+        let force_render = match readiness {
+            FrameReadiness::Ready => force_render,
+            // Nothing of the last frame can be reused: its tiles went with the
+            // old device.
+            FrameReadiness::Recreated => true,
+            FrameReadiness::Unavailable => {
+                // Nothing would be shown. Every vsync asks again.
+                if force_render {
+                    self.state.force_render_pending.set(true);
+                }
+                self.state.frame_signal.take();
+                unsafe { ValidateRect(Some(handle), None).ok().log_err() };
+                return Some(0);
+            }
+        };
         let mut request_frame = self.state.callbacks.request_frame.take()?;
 
         self.state.direct_manipulation.update();
@@ -1648,11 +1648,6 @@ impl WindowsWindowInner {
         }
 
         let force_render = force_render || self.state.force_render_pending.take();
-        if force_render {
-            // Re-enable drawing after a device loss recovery. The forced render
-            // will rebuild the scene with fresh atlas textures.
-            self.state.renderer.borrow_mut().mark_drawable();
-        }
         let (signal_at, signal_source) = self.state.frame_signal.take().map_or(
             (None, FrameRequestSource::NativeCallback),
             |(at, source)| (Some(at), source),

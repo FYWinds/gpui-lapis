@@ -776,7 +776,7 @@ impl D3D11Renderer {
 
     /// Takes the probe measurements the GPU has finished since the last call,
     /// oldest first, without waiting for the others.
-    pub fn take_backdrop_readings(&mut self) -> Vec<(ProbeId, f32)> {
+    pub(crate) fn take_backdrop_readings(&mut self) -> Vec<(ProbeId, f32)> {
         let mut readings = Vec::new();
         let probes = &mut self.effects.probes;
         let Some(devices) = &self.devices else {
@@ -798,8 +798,8 @@ impl D3D11Renderer {
 
     /// Drops the effect textures that frames stopped using a while ago. Called
     /// also when nothing is drawn, which is when a page with effects was left.
-    pub fn trim_effect_textures(&mut self) {
-        if !self.effects.pool.trim(Instant::now()) {
+    pub(crate) fn trim_effect_textures(&mut self) {
+        if !self.effects.pool.trim(Instant::now()) || self.check_device().is_err() {
             return;
         }
         if self.effects.pool.textures.is_empty() {
@@ -812,10 +812,12 @@ impl D3D11Renderer {
 
     /// Drops all effect textures, for a window that can't be seen. Its next
     /// frame creates them again.
-    pub fn release_effect_textures(&mut self) {
+    pub(crate) fn release_effect_textures(&mut self) {
         if !self.effects.pool.textures.is_empty() {
             self.effects.pool.textures.clear();
-            self.return_released_memory();
+            if self.check_device().is_ok() {
+                self.return_released_memory();
+            }
         }
     }
 

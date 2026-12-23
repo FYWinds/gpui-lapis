@@ -78,7 +78,6 @@ impl WindowRegistry {
 
     /// Dispatch can re-enter teardown. Release the borrow before the first
     /// callback and skip HWNDs destroyed and possibly reused since the snapshot.
-    #[cfg(any(feature = "d3d11", test))]
     pub(crate) fn for_each_live_window(&self, mut visit: impl FnMut(HWND)) {
         let windows: SmallVec<[_; 4]> = self
             .windows
