@@ -8291,13 +8291,9 @@ impl Window {
                 .y;
             inspector.update(cx, |inspector, _cx| {
                 if let Some(depth) = inspector.pick_depth.as_mut() {
+                    let max_depth = self.inspector_hits(&self.rendered_frame).len() as f32 - 0.5;
                     *depth += f32::from(delta_y) / SCROLL_PIXELS_PER_LAYER;
-                    let max_depth = self.mouse_hit_test.ids.len() as f32 - 0.5;
-                    if *depth < 0.0 {
-                        *depth = 0.0;
-                    } else if *depth > max_depth {
-                        *depth = max_depth;
-                    }
+                    *depth = depth.min(max_depth).max(0.0);
                     if let Some((_, inspector_id)) =
                         self.hovered_inspector_hitbox(inspector, &self.rendered_frame)
                     {
@@ -8314,17 +8310,35 @@ impl Window {
         inspector: &Inspector,
         frame: &Frame,
     ) -> Option<(HitboxId, crate::InspectorElementId)> {
-        if let Some(pick_depth) = inspector.pick_depth {
-            let depth = (pick_depth as i64).try_into().unwrap_or(0);
-            let max_skipped = self.mouse_hit_test.ids.len().saturating_sub(1);
-            let skip_count = (depth as usize).min(max_skipped);
-            for hitbox_id in self.mouse_hit_test.ids.iter().skip(skip_count) {
-                if let Some(inspector_id) = frame.inspector_hitboxes.get(hitbox_id) {
-                    return Some((*hitbox_id, inspector_id.clone()));
-                }
-            }
-        }
-        None
+        let depth = inspector.pick_depth? as usize;
+        let hits = self.inspector_hits(frame);
+        let (hitbox_id, inspector_id) = hits.get(depth).or(hits.last())?;
+        Some((*hitbox_id, (*inspector_id).clone()))
+    }
+
+    /// Returns the elements under the mouse that can be picked, topmost first. Layers that fill
+    /// the window come last: the one for notifications, for example, is above everything but rarely
+    /// meant.
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    fn inspector_hits<'a>(
+        &self,
+        frame: &'a Frame,
+    ) -> SmallVec<[(HitboxId, &'a crate::InspectorElementId); 16]> {
+        let root = self.root_size();
+        let fills_window = |id: HitboxId| {
+            let hitbox = frame.hitboxes.iter().find(|hitbox| hitbox.id == id);
+            hitbox.is_some_and(|hitbox| {
+                let visible = hitbox.bounds.intersect(&hitbox.content_mask.bounds).size;
+                // Rounding to physical pixels can make a layer slightly smaller than the window.
+                visible.width > root.width - px(1.) && visible.height > root.height - px(1.)
+            })
+        };
+        let ids = self.mouse_hit_test.ids.iter();
+        let mut hits: SmallVec<[_; 16]> = ids
+            .filter_map(|id| Some((*id, frame.inspector_hitboxes.get(id)?)))
+            .collect();
+        hits.sort_by_cached_key(|(id, _)| fills_window(*id));
+        hits
     }
 
     /// For testing: set the current modifier keys state.
@@ -13159,6 +13173,88 @@ mod inspector_tests {
             inspector.update(cx, |inspector, _| inspector.start_picking());
             window.draw(cx).clear(cx);
             assert!(!window.rendered_frame.inspector_hitboxes.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn picking_prefers_elements_to_layers_that_fill_the_window(cx: &mut TestAppContext) {
+        struct Layered;
+        impl Render for Layered {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let list = div().id("list").w_full().h(px(5000.)).flex_shrink_0();
+                div()
+                    .id("content")
+                    .size_full()
+                    .child(div().id("button").size(px(20.)))
+                    .child(
+                        div()
+                            .id("viewport")
+                            .h(px(100.))
+                            .overflow_hidden()
+                            .child(list),
+                    )
+                    .child(div().id("layer").absolute().inset_0())
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Layered);
+        cx.update(|window, cx| window.toggle_inspector(cx));
+        // At 1203 by 803 physical pixels, the layer is a rounding error narrower than the window.
+        for (scale, width, height) in [(1., 1200., 800.), (1.25, 1203., 803.)] {
+            cx.simulate_scale_factor_change(scale);
+            cx.simulate_resize(size(px(width / scale), px(height / scale)));
+            for (y, element) in [(5., "button"), (50., "list"), (200., "layer")] {
+                cx.update(|window, cx| {
+                    window.draw(cx).clear(cx);
+                    window.simulate_mouse_move(point(px(5.), px(y)), cx);
+                    let inspector = window.inspector().expect("open inspector").read(cx);
+                    let id = inspector.active_element_id().expect("hovered element");
+                    let path = id.path.global_id.to_string();
+                    assert!(path.ends_with(element), "{path} instead of {element}");
+                });
+            }
+        }
+    }
+
+    #[gpui::test]
+    fn scrolling_while_picking_stops_at_the_last_element(cx: &mut TestAppContext) {
+        struct Nested;
+        impl Render for Nested {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                // Hitboxes of the canvas can't be picked.
+                let insert_hitboxes = |bounds, window: &mut Window, _: &mut App| {
+                    for _ in 0..5 {
+                        window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                    }
+                };
+                div()
+                    .id("outer")
+                    .size(px(100.))
+                    .child(div().id("inner").size_full())
+                    .child(
+                        crate::canvas(insert_hitboxes, |_, _, _, _| ())
+                            .absolute()
+                            .inset_0(),
+                    )
+            }
+        }
+        let (_, cx) = cx.add_window_view(|_, _| Nested);
+        cx.update(|window, cx| {
+            window.toggle_inspector(cx);
+            window.draw(cx).clear(cx);
+            let position = point(px(5.), px(5.));
+            window.simulate_mouse_move(position, cx);
+            for (layers, element) in [(10., "outer"), (-1., "inner")] {
+                let delta = crate::ScrollDelta::Pixels(point(px(0.), px(36. * layers)));
+                let event = crate::ScrollEvent {
+                    position,
+                    delta,
+                    ..Default::default()
+                };
+                window.dispatch_event(PlatformInput::Scroll(event), cx);
+                let inspector = window.inspector().expect("open inspector").read(cx);
+                let id = inspector.active_element_id().expect("hovered element");
+                assert!(id.path.global_id.to_string().ends_with(element));
+            }
         });
     }
 
