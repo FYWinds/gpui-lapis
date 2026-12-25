@@ -8,6 +8,7 @@ The changes are the commits of the branch `lapis-effects` on top of the original
 * Effect layers: blur, glow, blend modes, masks and glass behind and around elements, and shaders of the application. Only for Direct3D 11.
 * Windows: a lost graphics device is survived, and destroyed windows are not woken.
 * Content can be scaled apart from the display, and boxes and text centered to the pixel, in windows that ask for it.
+* The inspector can be operated while picking and lists all elements, and windows report how long their frames take.
 
 Like the original it is under the [Apache License 2.0](LICENSE-APACHE). What follows is the README of the original.
 
