@@ -1315,6 +1315,18 @@ impl PlatformWindow for WindowsWindow {
             .log_err();
     }
 
+    fn drawn_frame(&self) -> Option<DrawnFrame> {
+        self.state.renderer.borrow().drawn_frame()
+    }
+
+    fn measure_gpu_time(&self, enabled: bool) {
+        self.state.renderer.borrow_mut().measure_gpu_time(enabled);
+    }
+
+    fn take_gpu_times(&self) -> Vec<(FrameId, Duration)> {
+        self.state.renderer.borrow_mut().take_gpu_times()
+    }
+
     fn take_backdrop_readings(&self) -> Vec<(ProbeId, f32)> {
         self.state.renderer.borrow_mut().take_backdrop_readings()
     }

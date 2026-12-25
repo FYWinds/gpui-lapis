@@ -1,10 +1,10 @@
 use crate::{
-    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, GpuSpecs,
-    HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas, PlatformDisplay,
-    PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow, Point, ProbeId,
-    PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration, TextInputStateChange,
-    WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowControlArea, WindowInsets,
-    WindowParams, WindowVisibility,
+    AnyWindowHandle, Bounds, Decorations, DevicePixels, DispatchEventResult, DisplayId, DrawnFrame,
+    FrameId, GpuSpecs, HeadlessAtlas, KeyDownEvent, NativeViewId, Pixels, Platform, PlatformAtlas,
+    PlatformDisplay, PlatformHeadlessRenderer, PlatformInput, PlatformInputHandler, PlatformWindow,
+    Point, ProbeId, PromptButton, RequestFrameOptions, Scene, Size, TextInputConfiguration,
+    TextInputStateChange, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
+    WindowControlArea, WindowInsets, WindowParams, WindowVisibility,
     platform::test::{TestDisplay, TestPlatform},
 };
 use gpui_util::ResultExt as _;
@@ -15,6 +15,7 @@ use std::{
     path::PathBuf,
     rc::{Rc, Weak},
     sync::{self, Arc},
+    time::Duration,
 };
 
 pub(crate) struct TestWindowState {
@@ -58,6 +59,8 @@ pub(crate) struct TestWindowState {
     frame_scheduled: bool,
     frame_callback_pending: bool,
     backdrop_readings: Vec<(ProbeId, f32)>,
+    frames_drawn: u64,
+    gpu_times: Vec<(FrameId, Duration)>,
     input_handler: Option<PlatformInputHandler>,
     text_input_configurations: Vec<TextInputConfiguration>,
     text_input_state_changes: Vec<TextInputStateChange>,
@@ -161,6 +164,8 @@ impl TestWindow {
             frame_scheduled: false,
             frame_callback_pending: false,
             backdrop_readings: Vec::new(),
+            frames_drawn: 0,
+            gpu_times: Vec::new(),
             input_handler: None,
             text_input_configurations: Vec::new(),
             text_input_state_changes: Vec::new(),
@@ -387,6 +392,17 @@ impl TestWindow {
     #[cfg(test)]
     pub(crate) fn simulate_backdrop_reading(&self, probe: ProbeId, luminance: f32) {
         self.0.lock().backdrop_readings.push((probe, luminance));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn last_frame_id(&self) -> FrameId {
+        FrameId(self.0.lock().frames_drawn)
+    }
+
+    /// Has the next frame request find that the GPU spent `time` on `frame`.
+    #[cfg(test)]
+    pub(crate) fn simulate_gpu_time(&self, frame: FrameId, time: Duration) {
+        self.0.lock().gpu_times.push((frame, time));
     }
 
     pub fn simulate_input(&mut self, event: PlatformInput) -> bool {
@@ -817,10 +833,22 @@ impl PlatformWindow for TestWindow {
         let mut state = self.0.lock();
         state.frame_callback_pending = true;
         state.frame_scheduled = true;
+        state.frames_drawn += 1;
         let device_size: Size<DevicePixels> = state.bounds.size.to_device_pixels(scale_factor);
         if let Some(renderer) = &mut state.renderer {
             renderer.render_scene(scene, device_size).warn_on_err();
         }
+    }
+
+    fn drawn_frame(&self) -> Option<DrawnFrame> {
+        Some(DrawnFrame {
+            id: Some(FrameId(self.0.lock().frames_drawn)),
+            ..DrawnFrame::default()
+        })
+    }
+
+    fn take_gpu_times(&self) -> Vec<(FrameId, Duration)> {
+        std::mem::take(&mut self.0.lock().gpu_times)
     }
 
     fn take_backdrop_readings(&self) -> Vec<(ProbeId, f32)> {

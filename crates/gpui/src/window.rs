@@ -80,6 +80,7 @@ pub(crate) mod a11y;
 mod dispatch;
 mod effect;
 mod focus;
+mod frame_stats;
 mod inert;
 mod native_view;
 mod prompts;
@@ -91,6 +92,8 @@ pub use a11y::A11ySubtreeBuilder;
 use focus::AnyWindowFocusListener;
 pub(crate) use focus::FocusGeneration;
 pub use focus::{FocusOutEvent, Focusable};
+pub use frame_stats::FrameStats;
+use frame_stats::FrameStatsRecorder;
 pub use native_view::NativeView;
 use native_view::NativeViewState;
 #[cfg(debug_assertions)]
@@ -1528,6 +1531,7 @@ pub struct Window {
     /// Tracks recent input event timestamps to determine if input is arriving at a high rate.
     /// Used to selectively enable VRR optimization only when input rate exceeds 60fps.
     input_rate_tracker: Rc<RefCell<InputRateTracker>>,
+    frame_stats: FrameStatsRecorder,
     #[cfg(feature = "profiler")]
     window_profiler: profiler::WindowProfiler,
     last_input_modality: InputModality,
@@ -2352,6 +2356,7 @@ impl Window {
                 handle
                     .update(&mut cx, |_, window, cx| {
                         window.follow_backdrop_probes(cx);
+                        window.follow_gpu_times();
                         if window.invalidator.is_dirty()
                             || !window.next_frame_callbacks.borrow().is_empty()
                             || window.scene_animation_interval.get().is_some()
@@ -2743,6 +2748,7 @@ impl Window {
             scene_animation_interval,
             animation_time: Duration::ZERO,
             input_rate_tracker,
+            frame_stats: FrameStatsRecorder::default(),
             #[cfg(feature = "profiler")]
             window_profiler: profiler::WindowProfiler::with_clock(handle.window_id(), clock)?,
             last_input_modality: InputModality::Mouse,
@@ -4168,6 +4174,7 @@ impl Window {
         let frame_dirty = self.invalidator.take_frame_dirty();
         #[cfg(feature = "profiler")]
         self.window_profiler.begin_draw();
+        let build_started = self.frame_stats.start();
 
         // Set up the per-App arena for element allocation during this draw.
         // This ensures that multiple test Apps have isolated arenas.
@@ -4333,6 +4340,9 @@ impl Window {
                 .end_draw(frame_dirty.dirty_at, frame_dirty.invalidations);
             self.debug_frame_overlay.record_frame(draw_duration);
         }
+        if let Some(started) = build_started {
+            self.frame_stats.record_build(started);
+        }
 
         // Exit the scope to obtain the arena-clear token this draw owes; the
         // scope's teardown itself happens in `ElementArenaScope::drop`.
@@ -4353,7 +4363,12 @@ impl Window {
         let _foreground_turn = profiler::journal::foreground_turn();
         #[cfg(feature = "profiler")]
         let present_start = self.window_profiler.now();
+        let submit_started = self.frame_stats.start();
         self.platform_window.draw(&self.rendered_frame.scene);
+        if let Some(started) = submit_started {
+            let frame = self.platform_window.drawn_frame();
+            self.frame_stats.record_present(started, frame);
+        }
         #[cfg(feature = "profiler")]
         self.window_profiler.record_present(
             present_start,

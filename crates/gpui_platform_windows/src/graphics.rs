@@ -1,8 +1,8 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::Result;
 use gpui::{
-    CustomShader, DevicePixels, GpuSpecs, PlatformAtlas, ProbeId, Scene, Size,
+    CustomShader, DevicePixels, DrawnFrame, FrameId, GpuSpecs, PlatformAtlas, ProbeId, Scene, Size,
     WindowBackgroundAppearance,
 };
 #[cfg(feature = "d3d11")]
@@ -132,6 +132,34 @@ impl GraphicsRenderer {
             Self::D3D11(ref mut renderer) => renderer.draw(_scene, _background),
             #[cfg(test)]
             Self::Unrendered => Ok(()),
+        }
+    }
+
+    /// The frame that the last call of [`Self::draw`] presented, if it did.
+    pub(crate) fn drawn_frame(&self) -> Option<DrawnFrame> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref renderer) => renderer.drawn_frame(),
+            #[cfg(test)]
+            Self::Unrendered => None,
+        }
+    }
+
+    pub(crate) fn measure_gpu_time(&mut self, _enabled: bool) {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.measure_gpu_time(_enabled),
+            #[cfg(test)]
+            Self::Unrendered => {}
+        }
+    }
+
+    pub(crate) fn take_gpu_times(&mut self) -> Vec<(FrameId, Duration)> {
+        match *self {
+            #[cfg(feature = "d3d11")]
+            Self::D3D11(ref mut renderer) => renderer.take_gpu_times(),
+            #[cfg(test)]
+            Self::Unrendered => Vec::new(),
         }
     }
 

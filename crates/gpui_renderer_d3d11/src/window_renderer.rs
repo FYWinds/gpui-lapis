@@ -5,7 +5,8 @@ use std::{
 
 use anyhow::Result;
 use gpui::{
-    DevicePixels, GpuSpecs, PlatformAtlas, ProbeId, Scene, Size, WindowBackgroundAppearance,
+    DevicePixels, DrawnFrame, FrameId, GpuSpecs, PlatformAtlas, ProbeId, Scene, Size,
+    WindowBackgroundAppearance,
 };
 use windows::Win32::Foundation::HWND;
 
@@ -51,6 +52,10 @@ pub struct D3D11WindowRenderer {
     /// Failures in a row to create or resize the renderer.
     failures: u32,
     retry_at: Option<Instant>,
+    /// Number of frames drawn, used as the next `FrameId`.
+    frames: u64,
+    drawn: Option<DrawnFrame>,
+    measures_gpu_time: bool,
 }
 
 impl D3D11WindowRenderer {
@@ -80,6 +85,9 @@ impl D3D11WindowRenderer {
             },
             failures: 0,
             retry_at: None,
+            frames: 0,
+            drawn: None,
+            measures_gpu_time: false,
         };
         this.prepare_frame();
         this
@@ -137,6 +145,7 @@ impl D3D11WindowRenderer {
         let mut renderer =
             D3D11Renderer::new(self.target, devices, self.font_params, self.atlas.clone())?;
         renderer.try_resize(self.size)?;
+        renderer.measure_gpu_time(self.measures_gpu_time);
         renderer.replace_when_presented(self.shown.take());
         Ok(renderer)
     }
@@ -173,13 +182,22 @@ impl D3D11WindowRenderer {
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
     ) -> Result<()> {
+        self.drawn = None;
         let Some(renderer) = &mut self.renderer else {
             return Ok(());
         };
-        let rendered = renderer.render_window(scene, background_appearance);
+        self.frames += 1;
+        let frame = FrameId(self.frames);
+        let rendered = renderer.render_window(scene, background_appearance, frame);
         let is_rendered = rendered.is_ok();
         match rendered.and_then(|()| renderer.present()) {
-            Ok(()) => self.failures = 0,
+            Ok(()) => {
+                self.failures = 0;
+                self.drawn = Some(DrawnFrame {
+                    id: Some(frame),
+                    redrawn: 1.0,
+                });
+            }
             Err(error) if renderer.check_device().is_err() => {
                 log::warn!("A frame was lost with the graphics device: {error:#}");
                 self.release();
@@ -189,6 +207,27 @@ impl D3D11WindowRenderer {
             Err(error) => return Err(error),
         }
         Ok(())
+    }
+
+    /// The frame that the last call of [`Self::draw`] presented, if it did.
+    pub fn drawn_frame(&self) -> Option<DrawnFrame> {
+        self.drawn
+    }
+
+    /// Starts or stops measuring the GPU time of frames.
+    pub fn measure_gpu_time(&mut self, enabled: bool) {
+        self.measures_gpu_time = enabled;
+        if let Some(renderer) = &mut self.renderer {
+            renderer.measure_gpu_time(enabled);
+        }
+    }
+
+    /// Takes the GPU times that arrived since the last call.
+    pub fn take_gpu_times(&mut self) -> Vec<(FrameId, Duration)> {
+        self.renderer
+            .as_mut()
+            .map(D3D11Renderer::take_gpu_times)
+            .unwrap_or_default()
     }
 
     /// Resizes the render target.

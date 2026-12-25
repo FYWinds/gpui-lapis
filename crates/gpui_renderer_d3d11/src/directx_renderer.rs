@@ -1,8 +1,8 @@
-use std::{ops::Range, slice, sync::Arc};
+use std::{ops::Range, slice, sync::Arc, time::Duration};
 
 use anyhow::{Context, Result};
 use gpui::{
-    AtlasTextureId, DevicePixels, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
+    AtlasTextureId, DevicePixels, FrameId, MonochromeSprite, PaintSurface, PaintedPath, PathCurve,
     PathPaint, PathTile, PolychromeSprite, PrimitiveBatch, Quad, Scene, Shadow, Size,
     SubpixelSprite, Underline, WindowBackgroundAppearance, quad_depth, quad_depth_scale,
 };
@@ -58,6 +58,7 @@ use crate::FontRenderingParams;
 use crate::directx_atlas::DirectXAtlas;
 use crate::directx_devices::DirectXDevices;
 use crate::directx_renderer::shader_resources::{ShaderModule, ShaderStage, shader_bytes};
+use crate::gpu_timer::GpuTimer;
 pub use effects::compile_shader;
 use effects::{EffectRenderer, OpaqueQuads};
 
@@ -106,6 +107,8 @@ pub(crate) struct D3D11Renderer {
     /// What `direct_composition` takes the place of.
     replaced_composition: Option<DirectComposition>,
     effects: EffectRenderer,
+    /// Present while GPU times are measured.
+    gpu_timer: Option<GpuTimer>,
     /// The viewport of the pass being drawn, with the current depth range.
     pass_viewport: D3D11_VIEWPORT,
     font_rendering_params: FontRenderingParams,
@@ -265,6 +268,7 @@ impl D3D11Renderer {
             direct_composition: None,
             replaced_composition: None,
             effects,
+            gpu_timer: None,
             pass_viewport,
             font_rendering_params,
             width: 1,
@@ -449,13 +453,41 @@ impl D3D11Renderer {
         Ok(())
     }
 
-    /// Renders a scene for a window, without presenting it.
+    /// Starts or stops measuring the GPU time of frames.
+    pub(crate) fn measure_gpu_time(&mut self, enabled: bool) {
+        let context = self.devices.as_ref().map(|it| it.device_context.clone());
+        self.gpu_timer = context.filter(|_| enabled).map(GpuTimer::new);
+    }
+
+    /// Takes the GPU times that arrived since the last call.
+    pub(crate) fn take_gpu_times(&mut self) -> Vec<(FrameId, Duration)> {
+        self.gpu_timer
+            .as_mut()
+            .map(GpuTimer::take)
+            .unwrap_or_default()
+    }
+
+    /// Renders a scene for a window, without presenting it. The GPU time is
+    /// reported for `frame`.
     pub(crate) fn render_window(
         &mut self,
         scene: &Scene,
         background_appearance: WindowBackgroundAppearance,
+        frame: FrameId,
     ) -> Result<()> {
-        self.render(scene, clear_color(background_appearance))
+        let queries = match self.gpu_timer.as_mut().map(GpuTimer::begin).transpose() {
+            Ok(queries) => queries.flatten(),
+            Err(error) => {
+                log::error!("Can't measure the GPU time of frames: {error:#}");
+                self.gpu_timer = None;
+                None
+            }
+        };
+        let rendered = self.render(scene, clear_color(background_appearance));
+        if let (Some(timer), Some(queries)) = (&mut self.gpu_timer, queries) {
+            timer.end(queries, rendered.is_ok().then_some(frame));
+        }
+        rendered
     }
 
     /// Clear the render target to `clear_color` and encode every

@@ -3,6 +3,7 @@
 mod directx_atlas;
 mod directx_devices;
 mod directx_renderer;
+mod gpu_timer;
 #[cfg(any(test, feature = "headless-renderer"))]
 mod headless;
 mod recovery;

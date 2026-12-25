@@ -107,25 +107,20 @@ mod profiler {
     use std::collections::VecDeque;
     use std::time::{Duration, Instant};
 
-    use anyhow::{Context, Result};
-    use windows::Win32::Foundation::S_OK;
+    use anyhow::Result;
     use windows::Win32::Graphics::Direct3D11::{
-        D3D11_ASYNC_GETDATA_DONOTFLUSH, D3D11_QUERY_DATA_PIPELINE_STATISTICS,
-        D3D11_QUERY_DATA_TIMESTAMP_DISJOINT, D3D11_QUERY_DESC, D3D11_QUERY_PIPELINE_STATISTICS,
-        D3D11_QUERY_TIMESTAMP, D3D11_QUERY_TIMESTAMP_DISJOINT, ID3D11Asynchronous,
-        ID3D11DeviceContext, ID3D11Query,
+        D3D11_QUERY_DATA_PIPELINE_STATISTICS, D3D11_QUERY_PIPELINE_STATISTICS, ID3D11DeviceContext,
+        ID3D11Query,
     };
-    use windows::core::Interface;
+
+    use crate::gpu_timer::{FrameTime, TimeQueries, create_query, query_data};
 
     /// How long `take_stats` waits for the GPU to finish the pending frames.
     const READ_TIMEOUT: Duration = Duration::from_secs(30);
 
     /// The queries recorded around one frame.
     pub(super) struct FrameQueries {
-        /// Makes the timestamps comparable and reports their frequency.
-        disjoint: ID3D11Query,
-        start: ID3D11Query,
-        end: ID3D11Query,
+        time: TimeQueries,
         statistics: ID3D11Query,
     }
 
@@ -136,8 +131,8 @@ mod profiler {
         fragment_shader_invocations: u64,
     }
 
-    /// Measures frames submitted by `render_scene` with GPU queries: a start and
-    /// end timestamp and the pipeline statistics of each frame.
+    /// Measures frames submitted by `render_scene` with GPU queries: the time and
+    /// the pipeline statistics of each frame.
     ///
     /// Rendering never waits on the GPU. Finished frames are read as later frames
     /// are submitted, and the rest are waited for when stats are taken.
@@ -163,25 +158,25 @@ mod profiler {
         pub(super) fn begin_frame(&mut self) -> Result<FrameQueries> {
             let frame = match self.free.pop() {
                 Some(frame) => frame,
-                None => self.create_frame_queries()?,
+                None => FrameQueries {
+                    time: TimeQueries::new(&self.device_context)?,
+                    statistics: create_query(
+                        &self.device_context,
+                        D3D11_QUERY_PIPELINE_STATISTICS,
+                    )?,
+                },
             };
-            // SAFETY: the queries were created on this context's device, and every
-            // `Begin` is paired with an `End` in `end_frame`.
-            unsafe {
-                self.device_context.Begin(&frame.disjoint);
-                self.device_context.End(&frame.start);
-                self.device_context.Begin(&frame.statistics);
-            }
+            frame.time.begin(&self.device_context);
+            // SAFETY: the query was created on this context's device, and
+            // `end_frame` ends it.
+            unsafe { self.device_context.Begin(&frame.statistics) };
             Ok(frame)
         }
 
         pub(super) fn end_frame(&mut self, frame: FrameQueries) -> Result<()> {
-            // SAFETY: `begin_frame` began these queries on this context.
-            unsafe {
-                self.device_context.End(&frame.statistics);
-                self.device_context.End(&frame.end);
-                self.device_context.End(&frame.disjoint);
-            }
+            // SAFETY: `begin_frame` began the query on this context.
+            unsafe { self.device_context.End(&frame.statistics) };
+            frame.time.end(&self.device_context);
             self.pending.push_back(frame);
             // Read what has finished so a long measurement doesn't keep every
             // frame's queries alive.
@@ -213,28 +208,6 @@ mod profiler {
             Ok(std::mem::take(&mut self.stats))
         }
 
-        fn create_frame_queries(&self) -> Result<FrameQueries> {
-            // SAFETY: every device context belongs to a device.
-            let device = unsafe { self.device_context.GetDevice() }?;
-            let create = |query| -> Result<ID3D11Query> {
-                let desc = D3D11_QUERY_DESC {
-                    Query: query,
-                    MiscFlags: 0,
-                };
-                let mut query = None;
-                // SAFETY: `desc` is a valid query description, and `CreateQuery`
-                // writes the new query to `query`.
-                unsafe { device.CreateQuery(&desc, Some(&mut query))? };
-                query.context("creating GPU frame query")
-            };
-            Ok(FrameQueries {
-                disjoint: create(D3D11_QUERY_TIMESTAMP_DISJOINT)?,
-                start: create(D3D11_QUERY_TIMESTAMP)?,
-                end: create(D3D11_QUERY_TIMESTAMP)?,
-                statistics: create(D3D11_QUERY_PIPELINE_STATISTICS)?,
-            })
-        }
-
         /// Adds the oldest pending frame's stats and recycles its queries.
         fn record(&mut self, stats: FrameStats) {
             if let Some(frame_time) = stats.frame_time {
@@ -254,64 +227,27 @@ mod profiler {
         /// yet. `flush` submits pending work to the GPU so that a frame being
         /// waited on can finish.
         fn read_frame(&self, frame: &FrameQueries, flush: bool) -> Result<Option<FrameStats>> {
-            // The disjoint query ends last, so once it's ready the others are too.
-            let Some(disjoint) =
-                self.query_data::<D3D11_QUERY_DATA_TIMESTAMP_DISJOINT>(&frame.disjoint, flush)?
-            else {
+            let context = &self.device_context;
+            let Some(FrameTime(frame_time)) = frame.time.read(context, flush)? else {
                 return Ok(None);
             };
-            let start = self.query_data::<u64>(&frame.start, flush)?;
-            let end = self.query_data::<u64>(&frame.end, flush)?;
-            let statistics =
-                self.query_data::<D3D11_QUERY_DATA_PIPELINE_STATISTICS>(&frame.statistics, flush)?;
-            let (Some(start), Some(end), Some(statistics)) = (start, end, statistics) else {
-                return Ok(None);
-            };
-
-            // A disjoint frame's timestamps aren't comparable, for example because
-            // the GPU clock changed, so only its invocation counts are kept.
-            let frame_time = (!disjoint.Disjoint.as_bool()
-                && disjoint.Frequency > 0
-                && end >= start)
-                .then(|| Duration::from_secs_f64((end - start) as f64 / disjoint.Frequency as f64));
-            Ok(Some(FrameStats {
+            let statistics: Option<D3D11_QUERY_DATA_PIPELINE_STATISTICS> =
+                query_data(context, &frame.statistics, flush)?;
+            Ok(statistics.map(|statistics| FrameStats {
                 frame_time,
                 vertex_shader_invocations: statistics.VSInvocations,
                 fragment_shader_invocations: statistics.PSInvocations,
             }))
-        }
-
-        /// Returns a query's result, or `None` while the GPU is still working on it.
-        fn query_data<T: Default>(&self, query: &ID3D11Query, flush: bool) -> Result<Option<T>> {
-            let mut data = T::default();
-            let flags = if flush {
-                0
-            } else {
-                D3D11_ASYNC_GETDATA_DONOTFLUSH.0 as u32
-            };
-            let query: ID3D11Asynchronous = query.cast()?;
-            // SAFETY: `data` is a `T`, the result type of this query, and lives
-            // for the whole call. The wrapper in `windows` maps `S_FALSE` (not
-            // ready yet) to `Ok`, so this calls through the vtable to see it.
-            let result = unsafe {
-                (Interface::vtable(&self.device_context).GetData)(
-                    Interface::as_raw(&self.device_context),
-                    query.as_raw(),
-                    (&raw mut data).cast(),
-                    std::mem::size_of::<T>() as u32,
-                    flags,
-                )
-            };
-            result.ok().context("reading GPU frame query")?;
-            Ok((result == S_OK).then_some(data))
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
     use super::*;
-    use gpui::PlatformHeadlessRenderer;
+    use gpui::{FrameId, PlatformHeadlessRenderer};
 
     fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
         Size {
@@ -359,6 +295,39 @@ mod tests {
 
         renderer.render_scene(&Scene::default(), device_size(16, 17))?;
         assert_ne!(renderer.render_target(), first);
+        Ok(())
+    }
+
+    #[test]
+    fn gpu_times_arrive_for_the_frames_drawn_while_measuring() -> Result<()> {
+        let mut headless = D3D11HeadlessRenderer::new()?;
+        let renderer = headless.renderer();
+        renderer.try_resize(device_size(64, 64))?;
+        let draw = |renderer: &mut D3D11Renderer, frame| {
+            let background = gpui::WindowBackgroundAppearance::Opaque;
+            renderer.render_window(&Scene::default(), background, FrameId(frame))
+        };
+        draw(renderer, 1)?;
+        renderer.measure_gpu_time(true);
+
+        let deadline = Instant::now() + Duration::from_secs(30);
+        let mut next = 2;
+        let mut frames = Vec::new();
+        // The time of a frame is left out if the GPU clock changed.
+        while frames.is_empty() {
+            anyhow::ensure!(Instant::now() < deadline, "the GPU times never arrived");
+            draw(renderer, next)?;
+            next += 1;
+            // In a window, presenting flushes.
+            renderer.flush();
+            frames.extend(renderer.take_gpu_times().iter().map(|(frame, _)| frame.0));
+            std::thread::yield_now();
+        }
+        assert!(frames.iter().all(|frame| (2..next).contains(frame)));
+
+        renderer.measure_gpu_time(false);
+        draw(renderer, next)?;
+        assert!(renderer.take_gpu_times().is_empty());
         Ok(())
     }
 

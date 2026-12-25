@@ -1,0 +1,1 @@
+gpui: Add `Window::collect_frame_stats` and `Window::frame_stats`, which list the CPU and GPU time of the latest 240 frames. Both work in release builds without a cargo feature. The GPU time is only measured on Windows.

@@ -1266,6 +1266,31 @@ pub enum TextInputStateChange {
     ContentChanged,
 }
 
+/// Identifies a presented frame of a window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct FrameId(pub u64);
+
+/// A frame that a [`PlatformWindow`] presented.
+#[derive(Clone, Copy, Debug)]
+#[doc(hidden)]
+pub struct DrawnFrame {
+    /// Names the frame in [`PlatformWindow::take_gpu_times`].
+    pub id: Option<FrameId>,
+    /// Fraction of the window's pixels that were redrawn, from 0 to 1.
+    pub redrawn: f32,
+}
+
+impl Default for DrawnFrame {
+    /// All of the window was redrawn.
+    fn default() -> Self {
+        Self {
+            id: None,
+            redrawn: 1.0,
+        }
+    }
+}
+
 #[expect(missing_docs)]
 pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     /// Returns the window's bounds; see [`crate::Window::bounds`] for what they
@@ -1441,6 +1466,18 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_appearance_changed(&self, callback: Box<dyn FnMut()>);
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn draw(&self, scene: &Scene);
+    /// The frame that the last [`Self::draw`] presented, if it did.
+    fn drawn_frame(&self) -> Option<DrawnFrame> {
+        Some(DrawnFrame::default())
+    }
+    /// Starts or stops measuring the GPU time of frames.
+    fn measure_gpu_time(&self, _enabled: bool) {}
+    /// Takes the GPU times measured since the last call. Called on every frame
+    /// request, also when there is nothing to draw, so it must not wait for
+    /// frames that aren't finished.
+    fn take_gpu_times(&self) -> Vec<(FrameId, Duration)> {
+        Vec::new()
+    }
     fn schedule_frame(&self) {}
     /// Takes the luminances measured for backdrop probes since the last call.
     /// Called on every frame request, also when there is nothing to draw, so it
