@@ -255,6 +255,24 @@ fn textures_stay_until_frames_stop_using_them() {
 }
 
 #[test]
+fn growing_layer_replaces_its_textures() {
+    let mut stage = Stage::new();
+    let mut draw = |width: f32, height: f32| {
+        stage.draw(move || {
+            let layer = div().w(px(width)).h(px(height)).bg(blue());
+            with_effect(layer, Effect::new().blur(px(2.))).into_any_element()
+        });
+        let mut renderer = stage.renderer.0.borrow_mut();
+        renderer.renderer().effects.pool.textures.len()
+    };
+    let at_first = draw(20., 20.);
+    for step in 1..=20 {
+        let size = 20. + 12. * step as f32;
+        assert!(draw(size, size) <= at_first, "{size}");
+    }
+}
+
+#[test]
 fn last_frame_is_measured_when_no_frame_follows() {
     let probe = BackdropProbe::new();
     let id = probe.id();

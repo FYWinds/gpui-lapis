@@ -67,8 +67,7 @@ const MAX_PASS_SIGMA: f32 = 4.0;
 const TENT_VARIANCE: f32 = 0.75;
 /// Variance, in squared texels, that magnifying through a cubic B-spline adds.
 const BSPLINE_VARIANCE: f32 = 1.0 / 3.0;
-/// Pooled textures grow in steps of this many pixels, so that layers whose
-/// size changes a little from frame to frame keep their texture.
+/// The smallest step in which the sides of pooled textures grow.
 const POOL_GRANULARITY: u32 = 64;
 /// How long a pooled texture that frames stopped using is kept for the next
 /// frame that needs one like it.
@@ -1186,8 +1185,9 @@ impl D3D11Renderer {
 #[derive(Default)]
 struct TexturePool {
     textures: Vec<PooledTexture>,
-    /// When the last frame began.
+    /// When the last frame began, and the one before it.
     frame_started: Option<Instant>,
+    previous_frame_started: Option<Instant>,
 }
 
 struct PooledTexture {
@@ -1214,7 +1214,7 @@ impl TexturePool {
     /// Makes every texture available, also those a failed frame left in use.
     fn begin_frame(&mut self, now: Instant) {
         self.trim(now);
-        self.frame_started = Some(now);
+        self.previous_frame_started = self.frame_started.replace(now);
         for texture in &mut self.textures {
             texture.in_use = false;
             texture.in_last_frame = false;
@@ -1271,14 +1271,16 @@ impl TexturePool {
         levels: u32,
     ) -> Result<usize> {
         let now = self.frame_started.context("no frame has begun")?;
-        let fits = |texture: &PooledTexture| {
-            let has = texture.levels.len() as u32;
+        let is_free = |texture: &PooledTexture| {
             !texture.in_use
+                && texture.depth_stencil_view.is_some() == depth
+                && texture.levels.is_empty() == (levels == 0)
+        };
+        let fits = |texture: &PooledTexture| {
+            is_free(texture)
                 && texture.size[0] >= size[0]
                 && texture.size[1] >= size[1]
-                && texture.depth_stencil_view.is_some() == depth
-                && has >= levels
-                && (has == 0) == (levels == 0)
+                && texture.levels.len() as u32 >= levels
         };
         let area = |texture: &PooledTexture| texture.size[0] * texture.size[1];
         let index = match (0..self.textures.len())
@@ -1288,11 +1290,27 @@ impl TexturePool {
             Some(index) => index,
             None => {
                 // Every level is exactly half of the one before.
-                let step = POOL_GRANULARITY.max(1 << levels.saturating_sub(1));
-                let size = size.map(|side| side.max(1).next_multiple_of(step));
-                self.textures
-                    .push(PooledTexture::new(device, size, depth, levels, now)?);
-                self.textures.len() - 1
+                let least = POOL_GRANULARITY.max(1 << levels.saturating_sub(1));
+                let size = size.map(|side| pooled_side(side, least));
+                let texture = PooledTexture::new(device, size, depth, levels, now)?;
+                // The largest one of the last frame that is smaller was most
+                // likely this layer's before it grew.
+                let outgrown = |texture: &PooledTexture| {
+                    is_free(texture)
+                        && texture.size[0] <= size[0]
+                        && texture.size[1] <= size[1]
+                        && Some(texture.last_used) == self.previous_frame_started
+                };
+                let index = (0..self.textures.len())
+                    .filter(|&index| outgrown(&self.textures[index]))
+                    .max_by_key(|&index| area(&self.textures[index]))
+                    .unwrap_or(self.textures.len());
+                if index == self.textures.len() {
+                    self.textures.push(texture);
+                } else {
+                    self.textures[index] = texture;
+                }
+                index
             }
         };
         let texture = &mut self.textures[index];
@@ -1324,6 +1342,14 @@ impl TexturePool {
             size,
         }
     }
+}
+
+/// Rounds up in steps of about an eighth of the side, so that a layer that
+/// grows from frame to frame needs few textures on the way. `least` is a power
+/// of two.
+fn pooled_side(side: u32, least: u32) -> u32 {
+    let side = side.max(1);
+    side.next_multiple_of((side.next_power_of_two() / 8).max(least))
 }
 
 impl PooledTexture {
