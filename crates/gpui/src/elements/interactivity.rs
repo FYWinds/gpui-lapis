@@ -2750,6 +2750,8 @@ impl Interactivity {
                 window.on_mouse_event({
                     let pending_mouse_down = pending_mouse_down.clone();
                     let hitbox = hitbox.clone();
+                    #[cfg(any(feature = "inspector", debug_assertions))]
+                    let in_inspector = window.is_drawing_inspector();
                     move |event: &MouseMoveEvent, phase, window, cx| {
                         if phase == DispatchPhase::Capture {
                             return;
@@ -2778,6 +2780,10 @@ impl Interactivity {
                                     })
                                         as ExternalDragPayloadSource
                                 });
+                            #[cfg(any(feature = "inspector", debug_assertions))]
+                            if in_inspector {
+                                window.exclude_from_inspector_tree(&drag);
+                            }
                             cx.start_local_drag(AnyDrag {
                                 view: drag,
                                 value: listener.value,
@@ -3536,6 +3542,10 @@ where
         builder: &mut crate::A11ySubtreeBuilder,
     ) {
         self.element.a11y_synthetic_children(prepaint, builder);
+    }
+
+    fn inspector_kind(&self) -> Option<&'static str> {
+        self.element.inspector_kind()
     }
 
     fn request_layout(

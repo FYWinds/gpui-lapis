@@ -211,7 +211,9 @@ pub use image_format::{ClipboardImagePreferences, ImageFormat, ImageFormatIter};
 pub use input::{ElementInputHandler, EntityInputHandler};
 pub use inspector::InspectorElementId;
 #[cfg(any(feature = "inspector", debug_assertions))]
-pub use inspector::{Inspector, InspectorElementPath, InspectorRenderer, inspector_reflection};
+pub use inspector::{
+    Inspector, InspectorElementPath, InspectorNode, InspectorRenderer, inspector_reflection,
+};
 #[expect(deprecated)]
 pub use interactive::ScrollWheelEvent;
 pub use interactive::{

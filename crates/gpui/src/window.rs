@@ -82,6 +82,8 @@ mod effect;
 mod focus;
 mod frame_stats;
 mod inert;
+#[cfg(any(feature = "inspector", debug_assertions))]
+mod inspector_tree;
 mod native_view;
 mod prompts;
 mod replay;
@@ -828,6 +830,8 @@ pub(crate) struct Frame {
     next_inspector_instance_ids: FxHashMap<Rc<crate::InspectorElementPath>, usize>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector_hitboxes: FxHashMap<HitboxId, crate::InspectorElementId>,
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    inspector_nodes: Vec<crate::InspectorNode>,
     tab_stops: TabStopMap,
 }
 
@@ -908,6 +912,8 @@ struct PaintIndex {
     tab_handle_index: usize,
     line_layout_index: LineLayoutIndex,
     painted_images_index: usize,
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    inspector_nodes_index: usize,
 }
 
 impl Frame {
@@ -948,6 +954,8 @@ impl Frame {
 
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector_hitboxes: FxHashMap::default(),
+            #[cfg(any(feature = "inspector", debug_assertions))]
+            inspector_nodes: Vec::new(),
             tab_stops: TabStopMap::default(),
         }
     }
@@ -981,6 +989,7 @@ impl Frame {
         {
             self.next_inspector_instance_ids.clear();
             self.inspector_hitboxes.clear();
+            self.inspector_nodes.clear();
         }
     }
 
@@ -1562,6 +1571,10 @@ pub struct Window {
     /// Whether a mouse button was pressed in the inspector's panel and not released yet.
     #[cfg(any(feature = "inspector", debug_assertions))]
     pressed_in_inspector: bool,
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    inspector_tree: inspector_tree::InspectorTree,
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    inspector_highlight: Option<Bounds<Pixels>>,
     #[cfg(feature = "profiler")]
     debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay,
     pub(crate) a11y: A11y,
@@ -2783,6 +2796,10 @@ impl Window {
             inspector: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             pressed_in_inspector: false,
+            #[cfg(any(feature = "inspector", debug_assertions))]
+            inspector_tree: Default::default(),
+            #[cfg(any(feature = "inspector", debug_assertions))]
+            inspector_highlight: None,
             #[cfg(feature = "profiler")]
             debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay::new(),
             a11y: A11y::new(
@@ -4205,6 +4222,8 @@ impl Window {
         self.requested_autoscroll = None;
         self.begin_replay_frame();
         self.caches_views = !self.is_inspector_picking(cx);
+        #[cfg(any(feature = "inspector", debug_assertions))]
+        self.sync_inspector_tree();
 
         // Restore the previously-used input handler.
         // Place it back into a None slot (left by a previous .take()) so that
@@ -4316,6 +4335,8 @@ impl Window {
         self.invalidator.set_phase(DrawPhase::Focus);
         let previous_focus_path = self.rendered_frame.focus_path();
         let previous_window_active = self.rendered_frame.window_active;
+        #[cfg(any(feature = "inspector", debug_assertions))]
+        self.redraw_if_inspector_tree_changed();
         mem::swap(&mut self.rendered_frame, &mut self.next_frame);
         self.scene_animation_interval
             .set(self.rendered_frame.scene.animation_frame_interval());
@@ -4519,7 +4540,10 @@ impl Window {
         }
 
         #[cfg(any(feature = "inspector", debug_assertions))]
-        self.paint_inspector_hitbox(cx);
+        {
+            self.paint_inspector_hitbox(cx);
+            self.paint_inspector_highlight();
+        }
 
         #[cfg(feature = "profiler")]
         self.window_profiler
@@ -4857,6 +4881,8 @@ impl Window {
             tab_handle_index: self.next_frame.tab_stops.paint_index(),
             line_layout_index: self.text_system.layout_index(),
             painted_images_index: self.next_frame.painted_images.len(),
+            #[cfg(any(feature = "inspector", debug_assertions))]
+            inspector_nodes_index: self.next_frame.inspector_nodes.len(),
         }
     }
 
@@ -4912,6 +4938,10 @@ impl Window {
             &self.rendered_frame.painted_images
                 [range.start.painted_images_index..range.end.painted_images_index],
         );
+        #[cfg(any(feature = "inspector", debug_assertions))]
+        self.reuse_inspector_nodes(
+            range.start.inspector_nodes_index..range.end.inspector_nodes_index,
+        );
     }
 
     /// Push a text style onto the stack, and call a function with that style active.
@@ -4964,6 +4994,10 @@ impl Window {
     /// during the paint phase of element drawing.
     pub fn set_tooltip(&mut self, tooltip: AnyTooltip) -> TooltipId {
         self.invalidator.debug_assert_prepaint();
+        #[cfg(any(feature = "inspector", debug_assertions))]
+        if self.is_drawing_inspector() {
+            self.exclude_from_inspector_tree(&tooltip.view);
+        }
         let id = TooltipId(post_inc(&mut self.next_tooltip_id.0));
         if !self.is_inert {
             self.next_frame
@@ -8096,6 +8130,7 @@ impl Window {
     /// Toggles the inspector mode on this window.
     #[cfg(any(feature = "inspector", debug_assertions))]
     pub fn toggle_inspector(&mut self, cx: &mut App) {
+        self.inspector_highlight = None;
         self.inspector = match self.inspector {
             None => Some(cx.new(|_| Inspector::new())),
             Some(_) => {
@@ -8103,6 +8138,7 @@ impl Window {
                 self.rendered_frame.inspector_hitboxes = FxHashMap::default();
                 self.next_frame.next_inspector_instance_ids = FxHashMap::default();
                 self.next_frame.inspector_hitboxes = FxHashMap::default();
+                self.record_inspector_tree(false);
                 None
             }
         };

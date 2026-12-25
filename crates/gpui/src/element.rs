@@ -137,6 +137,12 @@ pub trait Element: 'static + Sized {
     ) {
     }
 
+    /// The name of this element in the inspector's element tree, by default that of its type.
+    /// Elements that return `None` are left out, and their children take their place.
+    fn inspector_kind(&self) -> Option<&'static str> {
+        Some(short_type_name(std::any::type_name::<Self>()))
+    }
+
     /// Convert this element into a dynamically-typed [`AnyElement`].
     fn into_any(self) -> AnyElement {
         AnyElement::new_please_call_into_any_to_avoid_double_box(self)
@@ -557,6 +563,14 @@ impl<E: Element> Drawable<E> {
                     debug_assert_eq!(&**global_id.as_ref().unwrap(), &*window.element_id_stack);
                 }
 
+                #[cfg(any(feature = "inspector", debug_assertions))]
+                let inspector_node_pushed = window.push_inspector_node(
+                    &self.element,
+                    global_id.as_ref(),
+                    inspector_id.as_ref(),
+                    bounds,
+                );
+
                 window.paint_dispatch_node(node_id, |window| {
                     self.element.paint(
                         global_id.as_ref(),
@@ -568,6 +582,11 @@ impl<E: Element> Drawable<E> {
                         cx,
                     );
                 });
+
+                #[cfg(any(feature = "inspector", debug_assertions))]
+                if inspector_node_pushed {
+                    window.pop_inspector_node();
+                }
 
                 if global_id.is_some() {
                     window.element_id_stack.pop();
@@ -797,6 +816,10 @@ impl Element for AnyElement {
         self.paint(window, cx);
     }
 
+    fn inspector_kind(&self) -> Option<&'static str> {
+        None
+    }
+
     fn into_any(self) -> AnyElement {
         self
     }
@@ -859,6 +882,12 @@ impl Element for Empty {
         _cx: &mut App,
     ) {
     }
+}
+
+/// Strips the path and the generic arguments off a type name.
+pub(crate) fn short_type_name(name: &'static str) -> &'static str {
+    let path = name.split('<').next().unwrap_or(name);
+    path.rsplit("::").next().unwrap_or(path)
 }
 
 #[inline(never)]

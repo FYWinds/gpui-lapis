@@ -258,9 +258,9 @@ pub struct ViewElement<V: View> {
     view: Option<V>,
     entity_id: Option<EntityId>,
     cached_style: Option<StyleRefinement>,
-    #[cfg(feature = "profiler")]
+    #[cfg(any(feature = "profiler", feature = "inspector", debug_assertions))]
     view_type_name: &'static str,
-    #[cfg(debug_assertions)]
+    #[cfg(any(feature = "inspector", debug_assertions))]
     source: &'static core::panic::Location<'static>,
 }
 
@@ -271,19 +271,22 @@ impl<V: View> ViewElement<V> {
         Self::with_type_name(view, type_name::<V>())
     }
 
-    /// Wraps a view whose draw time profiling attributes to `view_type_name`,
+    /// Wraps a view that profiling and the inspector call `view_type_name`,
     /// such as an entity's type rather than [`Entity`]'s.
     #[track_caller]
-    #[cfg_attr(not(feature = "profiler"), expect(unused_variables))]
+    #[cfg_attr(
+        not(any(feature = "profiler", feature = "inspector", debug_assertions)),
+        expect(unused_variables)
+    )]
     pub(crate) fn with_type_name(view: V, view_type_name: &'static str) -> Self {
         let entity_id = view.entity_id();
         ViewElement {
             entity_id,
             cached_style: None,
-            #[cfg(feature = "profiler")]
+            #[cfg(any(feature = "profiler", feature = "inspector", debug_assertions))]
             view_type_name,
             view: Some(view),
-            #[cfg(debug_assertions)]
+            #[cfg(any(feature = "inspector", debug_assertions))]
             source: core::panic::Location::caller(),
         }
     }
@@ -330,11 +333,18 @@ impl<V: View> Element for ViewElement<V> {
     }
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
-        #[cfg(debug_assertions)]
+        #[cfg(any(feature = "inspector", debug_assertions))]
         return Some(self.source);
 
-        #[cfg(not(debug_assertions))]
+        #[cfg(not(any(feature = "inspector", debug_assertions)))]
         return None;
+    }
+
+    /// Stateless components are left out: what they render has the same bounds.
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    fn inspector_kind(&self) -> Option<&'static str> {
+        self.entity_id
+            .map(|_| crate::element::short_type_name(self.view_type_name))
     }
 
     fn request_layout(

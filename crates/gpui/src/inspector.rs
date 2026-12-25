@@ -21,7 +21,9 @@ pub use conditional::*;
 #[cfg(any(feature = "inspector", debug_assertions))]
 mod conditional {
     use super::*;
-    use crate::{AnyElement, App, Context, Empty, IntoElement, Render, Window};
+    use crate::{
+        AnyElement, App, Bounds, Context, ElementId, Empty, IntoElement, Pixels, Render, Window,
+    };
     use gpui_util::collections::{FxHashMap, TypeIdHashMap};
     use std::{
         any::{Any, TypeId},
@@ -52,6 +54,28 @@ mod conditional {
         fn into(self) -> InspectorElementPath {
             self.clone()
         }
+    }
+
+    /// An element of the last frame, as returned by [`Window::inspector_tree`].
+    #[derive(Clone, Debug, PartialEq)]
+    pub struct InspectorNode {
+        /// Selects the element with [`Window::inspect`]. `None` for elements without a
+        /// [source location](crate::Element::source_location), such as text.
+        ///
+        /// It can name another element in later frames: elements with the same
+        /// [`InspectorElementPath`], such as the items of a list, are numbered in layout order.
+        pub id: Option<InspectorElementId>,
+        /// The name of the element's type, or of the view it draws, without path and generics.
+        pub kind: &'static str,
+        /// The element's own ID, if it has one.
+        pub element_id: Option<ElementId>,
+        /// Where the element was created.
+        pub source_location: Option<&'static std::panic::Location<'static>>,
+        /// The element's layout bounds in the window, before any
+        /// [`Effect`](crate::Effect) transforms it.
+        pub bounds: Bounds<Pixels>,
+        /// Number of ancestors in the tree.
+        pub depth: u32,
     }
 
     /// Function set on `App` to render the inspector UI.
@@ -89,9 +113,30 @@ mod conditional {
             }
         }
 
-        pub(crate) fn select(&mut self, id: InspectorElementId, window: &mut Window) {
+        /// Selects an element and ends picking mode. While the inspector is being updated, for
+        /// example in a listener on it, use this instead of [`Window::inspect`].
+        pub fn select(&mut self, id: InspectorElementId, window: &mut Window) {
             self.set_active_element_id(id, window);
-            self.pick_depth = None;
+            // The element is already active if the mouse is over it.
+            if self.pick_depth.take().is_some() {
+                window.refresh();
+            }
+        }
+
+        /// Clears the selection. The element returns to its original style.
+        pub fn deselect(&mut self, window: &mut Window) {
+            if self.active_element.take().is_some() {
+                window.refresh();
+            }
+        }
+
+        /// Returns the selected element to its original style and keeps it selected.
+        pub fn reset_active_element(&mut self, window: &mut Window) {
+            if let Some(active_element) = &mut self.active_element {
+                // Elements store their original state again when they are next drawn.
+                active_element.states.clear();
+                window.refresh();
+            }
         }
 
         pub(crate) fn hover(&mut self, id: InspectorElementId, window: &mut Window) {

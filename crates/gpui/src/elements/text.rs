@@ -258,6 +258,10 @@ impl Element for &'static str {
         None
     }
 
+    fn inspector_kind(&self) -> Option<&'static str> {
+        Some("Text")
+    }
+
     fn request_layout(
         &mut self,
         _id: Option<&GlobalElementId>,
@@ -322,6 +326,10 @@ impl Element for SharedString {
 
     fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
         None
+    }
+
+    fn inspector_kind(&self) -> Option<&'static str> {
+        Some("Text")
     }
 
     fn request_layout(
