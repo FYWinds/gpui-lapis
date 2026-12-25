@@ -111,6 +111,9 @@ struct DirectWriteState {
     font_files: FontDataCache<FontFileKey>,
     font_to_font_id: FxHashMap<Font, FontId>,
     font_info_cache: FxHashMap<usize, FontId>,
+    /// Fallbacks by their list of families. Each takes about a megabyte, and
+    /// all weights of a font use the same list.
+    font_fallbacks: FxHashMap<FontFallbacks, Option<IDWriteFontFallback>>,
     tab_intervals: FxHashMap<(FontId, Pixels), Pixels>,
     layout_line_scratch: Vec<u16>,
     glyph_utf16_starts_scratch: Vec<usize>,
@@ -168,6 +171,7 @@ impl DirectWriteTextSystem {
                 font_files: FontDataCache::default(),
                 font_to_font_id: FxHashMap::default(),
                 font_info_cache: FxHashMap::default(),
+                font_fallbacks: FxHashMap::default(),
                 tab_intervals: FxHashMap::default(),
                 layout_line_scratch: Vec::new(),
                 glyph_utf16_starts_scratch: Vec::new(),
@@ -432,6 +436,10 @@ impl DirectWriteState {
         font: &Font,
     ) -> Option<FontId> {
         let select_font = |this: &mut DirectWriteState, font: &Font| -> Option<FontId> {
+            let fallbacks = font
+                .fallbacks
+                .as_ref()
+                .and_then(|fallbacks| this.font_fallbacks(fallbacks, &components.factory));
             let info = [&this.custom_font_collection, &this.system_font_collection]
                 .into_iter()
                 .find_map(|font_collection| {
@@ -439,8 +447,7 @@ impl DirectWriteState {
                         font,
                         font_collection,
                         &components.factory,
-                        &this.system_font_collection,
-                        &this.custom_font_collection,
+                        fallbacks.as_ref(),
                         &components.system_ui_font_name,
                     )
                 })?;
@@ -467,6 +474,7 @@ impl DirectWriteState {
             .is_some();
             if font_collection_updated && let Some(collection) = collection {
                 self.system_font_collection = collection;
+                self.font_fallbacks.clear();
             }
             font_id = select_font(self, font);
         };
@@ -509,8 +517,29 @@ impl DirectWriteState {
         let set = unsafe { components.builder.CreateFontSet()? };
         let collection = unsafe { components.factory.CreateFontCollectionFromFontSet(&set)? };
         self.custom_font_collection = collection;
+        self.font_fallbacks.clear();
 
         Ok(())
+    }
+
+    fn font_fallbacks(
+        &mut self,
+        fallbacks: &FontFallbacks,
+        factory: &IDWriteFactory5,
+    ) -> Option<IDWriteFontFallback> {
+        if let Some(made) = self.font_fallbacks.get(fallbacks) {
+            return made.clone();
+        }
+        let made = Self::generate_font_fallbacks(
+            fallbacks,
+            factory,
+            &self.system_font_collection,
+            &self.custom_font_collection,
+        )
+        .log_err()
+        .flatten();
+        self.font_fallbacks.insert(fallbacks.clone(), made.clone());
+        made
     }
 
     /// Builds the fallback for a font's fallback families, each looked up
@@ -607,14 +636,13 @@ impl DirectWriteState {
         &Font {
             ref family,
             ref features,
-            ref fallbacks,
             weight,
             style,
+            ..
         }: &Font,
         collection: &IDWriteFontCollection1,
         factory: &IDWriteFactory5,
-        system_font_collection: &IDWriteFontCollection1,
-        custom_font_collection: &IDWriteFontCollection1,
+        fallbacks: Option<&IDWriteFontFallback>,
         system_ui_font_name: &SharedString,
     ) -> Option<FontInfo> {
         let family = gpui::font_name_with_fallbacks_shared(family, system_ui_font_name);
@@ -645,22 +673,12 @@ impl DirectWriteState {
                 let font_face = unsafe { font_face_ref.CreateFontFace().log_err()? };
                 let direct_write_features =
                     Self::generate_font_features(factory, features).log_err()?;
-                let fallbacks = fallbacks.as_ref().and_then(|fallbacks| {
-                    Self::generate_font_fallbacks(
-                        fallbacks,
-                        factory,
-                        system_font_collection,
-                        custom_font_collection,
-                    )
-                    .log_err()
-                    .flatten()
-                });
                 let font_info = FontInfo {
                     font_family_h: font_family_h.clone(),
                     face_info: font_face_info(&font_face),
                     font_face,
                     features: direct_write_features,
-                    fallbacks,
+                    fallbacks: fallbacks.cloned(),
                     font_collection: collection.clone(),
                 };
                 Some(font_info)
@@ -2502,6 +2520,27 @@ mod tests {
             system.fallback_font(base, character, &[fallback]),
             Some(fallback)
         );
+        Ok(())
+    }
+
+    #[test]
+    fn weights_share_fallbacks_until_fonts_are_added() -> Result<()> {
+        let system = DirectWriteTextSystem::new()?;
+        let fallbacks_of = |weight| -> Result<_> {
+            let id = system.font_id(&Font {
+                family: "Consolas".into(),
+                fallbacks: Some(FontFallbacks::from_fonts(vec!["Lilex".into()])),
+                weight,
+                ..Default::default()
+            })?;
+            let fallbacks = system.state.read().fonts[id.0].fallbacks.clone();
+            fallbacks.context("missing fallbacks")
+        };
+        let regular = fallbacks_of(FontWeight::NORMAL)?;
+        assert_eq!(fallbacks_of(FontWeight::BOLD)?, regular);
+        let font = include_bytes!("../../../assets/fonts/lilex/Lilex-Regular.ttf");
+        system.add_fonts(vec![Cow::Borrowed(font)])?;
+        assert_ne!(fallbacks_of(FontWeight::LIGHT)?, regular);
         Ok(())
     }
 
