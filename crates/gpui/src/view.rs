@@ -456,20 +456,17 @@ fn request_layout_view(
     cx: &mut App,
     render: &mut dyn FnMut(&mut Window, &mut App) -> AnyElement,
 ) -> (LayoutId, Option<AnyElement>) {
-    window.with_rendered_view(entity_id, |window| {
-        let caching_disabled = window.is_inspector_picking(cx);
-        match cached_style {
-            Some(style) if !caching_disabled => {
-                let mut root_style = Style::default();
-                root_style.refine(style);
-                let layout_id = window.request_layout(root_style, None, cx);
-                (layout_id, None)
-            }
-            _ => {
-                let mut element = render(window, cx);
-                let layout_id = element.request_layout(window, cx);
-                (layout_id, Some(element))
-            }
+    window.with_rendered_view(entity_id, |window| match cached_style {
+        Some(style) if window.caches_views => {
+            let mut root_style = Style::default();
+            root_style.refine(style);
+            let layout_id = window.request_layout(root_style, None, cx);
+            (layout_id, None)
+        }
+        _ => {
+            let mut element = render(window, cx);
+            let layout_id = element.request_layout(window, cx);
+            (layout_id, Some(element))
         }
     })
 }

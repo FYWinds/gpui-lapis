@@ -149,7 +149,7 @@ impl Window {
         cx: &mut App,
     ) {
         self.with_rendered_view(entity_id, |window| {
-            if window.is_inspector_picking(cx) || !cached {
+            if !cached || !window.caches_views {
                 element.as_mut().unwrap().paint(window, cx);
                 return;
             }

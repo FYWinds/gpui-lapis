@@ -148,8 +148,15 @@ mod conditional {
         }
 
         /// Starts element picking mode, allowing the user to select elements by clicking.
+        /// This doesn't redraw the window, see [`Window::refresh`].
         pub fn start_picking(&mut self) {
             self.pick_depth = Some(0.0);
+        }
+
+        /// Leaves element picking mode. The active element stays selected.
+        /// This doesn't redraw the window, see [`Window::refresh`].
+        pub fn stop_picking(&mut self) {
+            self.pick_depth = None;
         }
 
         /// Returns whether the inspector is currently in picking mode.

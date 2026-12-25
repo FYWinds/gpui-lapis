@@ -1540,6 +1540,9 @@ pub struct Window {
     long_press_timer: Option<Task<()>>,
     long_press_capture: Option<EntityId>,
     refreshing: bool,
+    /// Whether views are cached in this frame. Set once per frame, because a view has to be
+    /// painted in the way it was laid out.
+    pub(crate) caches_views: bool,
     pub(crate) activation_observers: SingleSubscriberSet<AnyObserver>,
     focus: Option<FocusId>,
     focus_enabled: bool,
@@ -1556,6 +1559,9 @@ pub struct Window {
     captured_hitbox: Option<HitboxId>,
     #[cfg(any(feature = "inspector", debug_assertions))]
     inspector: Option<Entity<Inspector>>,
+    /// Whether a mouse button was pressed in the inspector's panel and not released yet.
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    pressed_in_inspector: bool,
     #[cfg(feature = "profiler")]
     debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay,
     pub(crate) a11y: A11y,
@@ -2761,6 +2767,7 @@ impl Window {
             long_press_timer: None,
             long_press_capture: None,
             refreshing: false,
+            caches_views: true,
             activation_observers: SingleSubscriberSet::new(),
             focus: None,
             focus_enabled: true,
@@ -2774,6 +2781,8 @@ impl Window {
             captured_hitbox: None,
             #[cfg(any(feature = "inspector", debug_assertions))]
             inspector: None,
+            #[cfg(any(feature = "inspector", debug_assertions))]
+            pressed_in_inspector: false,
             #[cfg(feature = "profiler")]
             debug_frame_overlay: crate::debug_overlay::DebugFrameOverlay::new(),
             a11y: A11y::new(
@@ -4195,6 +4204,7 @@ impl Window {
         );
         self.requested_autoscroll = None;
         self.begin_replay_frame();
+        self.caches_views = !self.is_inspector_picking(cx);
 
         // Restore the previously-used input handler.
         // Place it back into a None slot (left by a previous .take()) so that
@@ -4439,23 +4449,7 @@ impl Window {
             self.a11y.begin_frame();
         }
 
-        let _inspector_width: Pixels = rems(30.0).to_pixels(self.rem_size());
-        let root_size = {
-            #[cfg(any(feature = "inspector", debug_assertions))]
-            {
-                if self.inspector.is_some() {
-                    let mut size = self.viewport_size;
-                    size.width = (size.width - _inspector_width).max(px(0.0));
-                    size
-                } else {
-                    self.viewport_size
-                }
-            }
-            #[cfg(not(any(feature = "inspector", debug_assertions)))]
-            {
-                self.viewport_size
-            }
-        };
+        let root_size = self.root_size();
 
         // Layout all root elements. Like the root element on the web, which
         // stretches to fill the viewport unless explicitly sized, window roots
@@ -4474,7 +4468,7 @@ impl Window {
         root_element.prepaint_as_root(Point::default(), root_size.into(), self, cx);
 
         #[cfg(any(feature = "inspector", debug_assertions))]
-        let inspector_element = self.prepaint_inspector(_inspector_width, cx);
+        let inspector_element = self.prepaint_inspector(cx);
 
         let native_start = self.next_frame.native_view_hitboxes.len();
         self.prepaint_deferred_draws(cx);
@@ -7062,10 +7056,10 @@ impl Window {
         self.mouse_hit_test = self.rendered_frame.hit_test(self.mouse_position());
 
         #[cfg(any(feature = "inspector", debug_assertions))]
-        if self.is_inspector_picking(cx) {
+        if !self.inspector_takes_mouse_event(event) && self.is_inspector_picking(cx) {
             self.reset_cursor_style(cx);
             self.handle_inspector_mouse_event(event, cx);
-            // When inspector is picking, all other mouse handling is skipped.
+            // Picking skips all other mouse handling, except in the inspector's own panel.
             return;
         }
 
@@ -8115,6 +8109,44 @@ impl Window {
         self.refresh();
     }
 
+    /// Returns the inspector of this window while it is open, except while its panel is being
+    /// rendered. The renderer set with [`App::set_inspector_renderer`] receives it as an argument.
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    pub fn inspector(&self) -> Option<Entity<Inspector>> {
+        self.inspector.clone()
+    }
+
+    /// Returns the width that the panel of an open inspector takes from the
+    /// right side of the window.
+    pub fn inspector_width(&self) -> Pixels {
+        rems(30.0).to_pixels(self.rem_size())
+    }
+
+    /// Returns the size of the window's root element, which leaves room for the inspector's panel.
+    fn root_size(&self) -> Size<Pixels> {
+        #[cfg(any(feature = "inspector", debug_assertions))]
+        if self.inspector.is_some() {
+            let width = self.viewport_size.width - self.inspector_width();
+            return size(width.max(px(0.)), self.viewport_size.height);
+        }
+        self.viewport_size
+    }
+
+    /// Returns whether a mouse event is for the inspector's panel. A press there also claims the
+    /// events up to the release, so that a drag can end anywhere.
+    #[cfg(any(feature = "inspector", debug_assertions))]
+    fn inspector_takes_mouse_event(&mut self, event: &dyn Any) -> bool {
+        let is_over = self.inspector.is_some() && self.mouse_position.x >= self.root_size().width;
+        if event.is::<crate::MouseDownEvent>() {
+            self.pressed_in_inspector = is_over;
+        }
+        let takes_event = is_over || self.pressed_in_inspector;
+        if event.is::<MouseUpEvent>() {
+            self.pressed_in_inspector = false;
+        }
+        takes_event
+    }
+
     /// Returns true if the window is in inspector mode.
     pub fn is_inspector_picking(&self, _cx: &App) -> bool {
         #[cfg(any(feature = "inspector", debug_assertions))]
@@ -8168,7 +8200,8 @@ impl Window {
     }
 
     #[cfg(any(feature = "inspector", debug_assertions))]
-    fn prepaint_inspector(&mut self, inspector_width: Pixels, cx: &mut App) -> Option<AnyElement> {
+    fn prepaint_inspector(&mut self, cx: &mut App) -> Option<AnyElement> {
+        let inspector_width = self.inspector_width();
         if let Some(inspector) = self.inspector.take() {
             let mut inspector_element = AnyView::from(inspector.clone()).into_any_element();
             inspector_element.prepaint_as_root(
@@ -13019,6 +13052,114 @@ mod inspector_tests {
                 .expect("close inspector");
             assert_closed_inspector(windows[0].into(), cx);
         }
+    }
+
+    #[gpui::test]
+    fn the_inspector_panel_stays_usable_while_picking(cx: &mut TestAppContext) {
+        let presses = Rc::new(Cell::new(0));
+        let counted = presses.clone();
+        cx.update(|cx| {
+            cx.set_inspector_renderer(Box::new(move |_, _, _| {
+                let counted = counted.clone();
+                div()
+                    .size_full()
+                    .on_mouse_down(MouseButton::Left, move |_, _, _| {
+                        counted.set(counted.get() + 1)
+                    })
+                    .into_any_element()
+            }));
+        });
+        let window = cx.add_window(|_, cx| InspectorTestRoot {
+            child: cx.new(|_| InspectorTestView::default()),
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            window.toggle_inspector(cx);
+            window.draw(cx).clear(cx);
+            let width = window.viewport_size().width;
+            let in_panel = point(width - window.inspector_width() / 2., px(20.));
+            let press = |position, window: &mut Window, cx: &mut App| {
+                window.simulate_mouse_move(position, cx);
+                let event = MouseDownEvent {
+                    position,
+                    button: MouseButton::Left,
+                    modifiers: Modifiers::default(),
+                    click_count: 1,
+                    first_mouse: false,
+                };
+                window.dispatch_event(PlatformInput::MouseDown(event), cx);
+            };
+            press(in_panel, window, cx);
+            assert_eq!(presses.get(), 1);
+            assert!(window.is_inspector_picking(cx));
+
+            let inspector = window.inspector().expect("open inspector");
+            inspector.update(cx, |inspector, _| inspector.stop_picking());
+            window.draw(cx).clear(cx);
+            press(point(px(5.), px(5.)), window, cx);
+            assert!(inspector.read(cx).active_element_id().is_none());
+            window.toggle_inspector(cx);
+            assert!(window.inspector().is_none());
+        })
+        .expect("press in the panel");
+    }
+
+    #[gpui::test]
+    fn a_drag_out_of_the_inspector_panel_ends_on_release(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            cx.set_inspector_renderer(Box::new(|_, _, _| {
+                div()
+                    .id("panel")
+                    .size_full()
+                    .on_drag((), |_, _, _, cx| cx.new(|_| crate::EmptyView))
+                    .into_any_element()
+            }));
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| InspectorTestRoot {
+            child: cx.new(|_| InspectorTestView::default()),
+        });
+        let panel_left = cx.update(|window, cx| {
+            window.toggle_inspector(cx);
+            window.draw(cx).clear(cx);
+            window.root_size().width
+        });
+        let at = |x| point(panel_left + px(x), px(50.));
+        let modifiers = Modifiers::default();
+        cx.simulate_mouse_down(at(50.), MouseButton::Left, modifiers);
+        cx.simulate_mouse_move(at(20.), MouseButton::Left, modifiers);
+        assert!(cx.update(|_, cx| cx.has_active_drag()));
+        cx.simulate_mouse_move(at(-20.), MouseButton::Left, modifiers);
+        cx.simulate_mouse_up(at(-20.), MouseButton::Left, modifiers);
+        cx.update(|window, cx| {
+            assert!(!cx.has_active_drag());
+            assert!(window.is_inspector_picking(cx));
+        });
+
+        // The next press outside the panel selects an element.
+        cx.simulate_mouse_down(point(px(5.), px(5.)), MouseButton::Left, modifiers);
+        assert!(!cx.update(|window, cx| window.is_inspector_picking(cx)));
+    }
+
+    #[gpui::test]
+    fn picking_can_start_with_cached_views_in_the_inspector_panel(cx: &mut TestAppContext) {
+        let view = cx.new(|_| InspectorTestView::default());
+        cx.update(|cx| {
+            cx.set_inspector_renderer(Box::new(move |_, _, _| {
+                let style = StyleRefinement::default().size(px(100.));
+                view.clone().cached(style).into_any_element()
+            }));
+        });
+        let (_, cx) = cx.add_window_view(|_, cx| InspectorTestRoot {
+            child: cx.new(|_| InspectorTestView::default()),
+        });
+        cx.update(|window, cx| {
+            window.toggle_inspector(cx);
+            let inspector = window.inspector().expect("open inspector");
+            inspector.update(cx, |inspector, _| inspector.stop_picking());
+            window.draw(cx).clear(cx);
+            inspector.update(cx, |inspector, _| inspector.start_picking());
+            window.draw(cx).clear(cx);
+            assert!(!window.rendered_frame.inspector_hitboxes.is_empty());
+        });
     }
 
     struct InspectorTestRoot {
