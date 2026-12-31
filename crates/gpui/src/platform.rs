@@ -2952,7 +2952,8 @@ pub struct WindowOptions {
     /// Leave this `false` for windows that rely on AppKit's native titlebar dragging.
     pub app_owns_titlebar_drag: bool,
 
-    /// The minimum frame interval while inactive without sustained high-rate input.
+    /// The minimum frame interval while inactive without scrolling or sustained
+    /// high-rate input.
     ///
     /// Defaults to approximately 30 fps. Set to `None` to disable this limit.
     /// The longest applicable interval wins; mandatory platform presentations bypass all limits.
