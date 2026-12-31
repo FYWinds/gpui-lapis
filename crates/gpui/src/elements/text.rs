@@ -607,6 +607,11 @@ struct TextLayoutInner {
     truncate_width: Option<Pixels>,
     size: Option<Size<Pixels>>,
     placement: Option<TextPlacement>,
+    /// Whether the lines were taken over from the previous frame.
+    is_reused: bool,
+    /// The layout of the whole text, if only a part of it fits. Measuring the text again
+    /// starts with it.
+    untruncated: SmallVec<[Arc<WrappedLineLayout>; 1]>,
 }
 
 #[derive(Clone, Copy)]
@@ -658,6 +663,7 @@ impl TextMeasure {
             return false;
         };
         measured.placement = None;
+        measured.is_reused = true;
         *self.element_state.0.borrow_mut() = Some(measured);
         true
     }
@@ -739,6 +745,7 @@ impl TextMeasure {
             };
         }
 
+        let mut untruncated = SmallVec::new();
         let (text, runs) = if text_style.line_clamp == Some(0) {
             (SharedString::default(), Cow::Borrowed(&[][..]))
         } else if let Some(hard_line_end) = hard_line_end {
@@ -766,29 +773,35 @@ impl TextMeasure {
                     &runs,
                     truncate_from,
                 )
-            } else if let Some(unclipped) = window
-                .text_system()
-                .shape_text(text.clone(), font_size, &runs, None, None)
-                .log_err()
-                && unclipped
-                    .iter()
-                    .all(|line| line.size(line_height).width <= truncate_width)
-            {
+            } else {
                 // The truncation decision below sums per-character advances,
                 // which overestimates the shaped width (no kerning), truncating
                 // text that fits exactly in its measured width. Skip truncation
                 // whenever the honestly-shaped text fits; the shaping result
                 // comes from the line layout cache when the same text was
                 // already measured untruncated this frame.
-                (text.clone(), Cow::Borrowed(runs.as_slice()))
-            } else {
-                line_wrapper.truncate_line(
-                    text.clone(),
-                    truncate_width,
-                    &truncation_affix,
-                    &runs,
-                    truncate_from,
-                )
+                let unclipped = window
+                    .text_system()
+                    .shape_text(text.clone(), font_size, &runs, None, None)
+                    .log_err();
+                let fits = unclipped.as_ref().is_some_and(|lines| {
+                    lines
+                        .iter()
+                        .all(|line| line.size(line_height).width <= truncate_width)
+                });
+                if fits {
+                    (text.clone(), Cow::Borrowed(runs.as_slice()))
+                } else {
+                    let lines = unclipped.into_iter().flatten();
+                    untruncated.extend(lines.map(|line| line.layout));
+                    line_wrapper.truncate_line(
+                        text.clone(),
+                        truncate_width,
+                        &truncation_affix,
+                        &runs,
+                        truncate_from,
+                    )
+                }
             }
         } else {
             (text.clone(), Cow::Borrowed(runs.as_slice()))
@@ -824,6 +837,8 @@ impl TextMeasure {
                 truncate_width,
                 size: Some(size),
                 placement: None,
+                is_reused: false,
+                untruncated,
             });
         }
         LeafMeasurement {
@@ -857,6 +872,8 @@ impl TextLayoutInner {
             truncate_width: self.truncate_width,
             size: self.size,
             placement: None,
+            is_reused: self.is_reused,
+            untruncated: self.untruncated.clone(),
         }
     }
 }
@@ -918,6 +935,12 @@ impl TextLayout {
             bounds,
             align: window.text_style().text_align,
         });
+        if element_state.is_reused {
+            let lines = element_state.lines.iter().map(|line| &line.layout);
+            for layout in lines.chain(&element_state.untruncated) {
+                window.text_system().use_held_line(layout);
+            }
+        }
     }
 
     fn paint(&self, text: &str, window: &mut Window, cx: &mut App) {
@@ -1671,6 +1694,8 @@ mod tests {
             truncate_width: None,
             size: None,
             placement: None,
+            is_reused: false,
+            untruncated: SmallVec::new(),
         }));
 
         assert_eq!(layout.wrapped_text(), "אב\nגד\nהו");

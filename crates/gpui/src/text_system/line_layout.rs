@@ -1081,6 +1081,9 @@ struct FrameCache {
     /// doesn't include the first request for a layout.
     used_lines: Vec<Arc<CacheKey>>,
     used_wrapped_lines: Vec<Arc<CacheKey>>,
+    /// Layouts of text that kept its measurement, so nothing requested them. Holding
+    /// them here keeps them cached while a cached view replays the text.
+    held_lines: Vec<Arc<WrappedLineLayout>>,
 }
 
 #[derive(Clone, Default)]
@@ -1088,6 +1091,7 @@ pub(crate) struct LineLayoutIndex {
     font_generation: usize,
     lines_index: usize,
     wrapped_lines_index: usize,
+    held_lines_index: usize,
 }
 
 impl LineLayoutCache {
@@ -1121,7 +1125,15 @@ impl LineLayoutCache {
             font_generation,
             lines_index: frame.used_lines.len(),
             wrapped_lines_index: frame.used_wrapped_lines.len(),
+            held_lines_index: frame.held_lines.len(),
         }
+    }
+
+    /// Records the use of a layout by text that kept it from an earlier frame.
+    pub(super) fn use_held_line(&self, layout: &Arc<WrappedLineLayout>) {
+        self.clear_if_font_generation_changed();
+        let mut state = self.state.borrow_mut();
+        state.current_frame.held_lines.push(layout.clone());
     }
 
     pub(super) fn reuse_layouts(&self, range: Range<LineLayoutIndex>) {
@@ -1152,6 +1164,10 @@ impl LineLayoutCache {
             }
             current_frame.used_wrapped_lines.push(key.clone());
         }
+
+        current_frame.held_lines.extend_from_slice(
+            &previous_frame.held_lines[range.start.held_lines_index..range.end.held_lines_index],
+        );
     }
 
     pub(super) fn truncate_layouts(&self, index: LineLayoutIndex) {
@@ -1165,6 +1181,7 @@ impl LineLayoutCache {
         current_frame
             .used_wrapped_lines
             .truncate(index.wrapped_lines_index);
+        current_frame.held_lines.truncate(index.held_lines_index);
     }
 
     pub(super) fn finish_frame(&self) {
@@ -1174,6 +1191,8 @@ impl LineLayoutCache {
             current_frame,
         } = &mut *self.state.borrow_mut();
         std::mem::swap(previous_frame, current_frame);
+        // These are from the frame before, and must not count as holders below.
+        current_frame.held_lines.clear();
         // Text that kept its measurement isn't shaped again, so the layouts it holds must
         // stay cached. Wrapped lines go first, since they hold their unwrapped lines.
         keep_held_layouts(
@@ -1602,6 +1621,43 @@ mod tests {
 
         assert!(Arc::ptr_eq(&shape("held"), &held));
         assert!(dropped.upgrade().is_none());
+    }
+
+    #[test]
+    fn replayed_text_that_kept_its_measurement_stays_cached() {
+        let text_system =
+            WindowTextSystem::new(Arc::new(TextSystem::new(Arc::new(NoopTextSystem::new()))));
+        let runs = [TextRun {
+            len: 4,
+            font: font("Lilex"),
+            ..Default::default()
+        }];
+        let line = text_system
+            .shape_text("text".into(), px(14.), &runs, Some(px(100.)), None)
+            .unwrap()
+            .remove(0)
+            .layout;
+        text_system.finish_frame();
+
+        // The element is drawn again without shaping its text, and dropped when the view
+        // around it is replayed.
+        let start = text_system.layout_index();
+        text_system.use_held_line(&line);
+        let mut range = start..text_system.layout_index();
+        let kept = line;
+        let line = Arc::downgrade(&kept);
+        drop(kept);
+        for _ in 0..3 {
+            text_system.finish_frame();
+            let start = text_system.layout_index();
+            text_system.reuse_layouts(range);
+            range = start..text_system.layout_index();
+        }
+        text_system.finish_frame();
+        assert!(line.upgrade().is_some());
+
+        text_system.finish_frame();
+        assert!(line.upgrade().is_none());
     }
 
     #[derive(Debug, Clone, Copy)]
