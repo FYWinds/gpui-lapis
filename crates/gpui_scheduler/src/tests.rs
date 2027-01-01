@@ -32,6 +32,35 @@ fn realtime_priority_bypasses_the_background_queue() {
 }
 
 #[test]
+fn a_stopped_scheduler_runs_nothing_that_wakes_later() {
+    let scheduler = Arc::new(TestScheduler::new(TestSchedulerConfig::default()));
+    let ran = Rc::new(RefCell::new(Vec::new()));
+    let (answer, answered) = oneshot::channel::<()>();
+    let waits = {
+        let ran = ran.clone();
+        scheduler.foreground().spawn(async move {
+            let _ = answered.await;
+            ran.borrow_mut().push("the one that waited");
+        })
+    };
+    let after = {
+        let ran = ran.clone();
+        scheduler.foreground().spawn(async move {
+            waits.await;
+            ran.borrow_mut().push("the one after it");
+        })
+    };
+    after.detach();
+    scheduler.run();
+    scheduler.stop();
+    answer.send(()).unwrap();
+    scheduler.run();
+    assert!(ran.borrow().is_empty());
+    // Nothing keeps what the tasks held.
+    assert_eq!(Rc::strong_count(&ran), 1);
+}
+
+#[test]
 fn test_foreground_executor_spawn() {
     let result = TestScheduler::once(async |scheduler| {
         let task = scheduler.foreground().spawn(async move { 42 });

@@ -53,6 +53,11 @@ impl TestDispatcher {
         self.scheduler.drain_tasks();
     }
 
+    /// See [`TestScheduler::stop`].
+    pub fn stop(&self) {
+        self.scheduler.stop();
+    }
+
     pub fn advance_clock(&self, by: Duration) {
         self.scheduler.advance_clock(by);
     }

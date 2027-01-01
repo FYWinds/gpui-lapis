@@ -177,6 +177,7 @@ impl TestScheduler {
                 is_main_thread: true,
                 non_determinism_error: None,
                 finished: false,
+                stopped: false,
                 parking_allowed_once: false,
                 unparked: false,
             })),
@@ -307,6 +308,12 @@ impl TestScheduler {
     }
 
     fn step_filtered(&self, filter: StepFilter) -> bool {
+        if self.state.lock().stopped {
+            // Not when they are scheduled: another thread may have woken them, and
+            // foreground tasks must be dropped on this one.
+            self.drain_tasks();
+            return false;
+        }
         let (elapsed_count, runnables_before) = {
             let mut state = self.state.lock();
             let end_ix = state
@@ -433,6 +440,13 @@ impl TestScheduler {
             drop(timers);
             drop(runnables);
         }
+    }
+
+    /// Nothing runs any more: drops all tasks, and from now on also those that
+    /// become ready later because another thread wakes them.
+    pub fn stop(&self) {
+        self.state.lock().stopped = true;
+        self.drain_tasks();
     }
 
     pub fn advance_clock_to_next_timer(&self) -> bool {
@@ -783,6 +797,8 @@ struct SchedulerState {
     non_determinism_error: Option<(String, Backtrace)>,
     parking_allowed_once: bool,
     finished: bool,
+    /// Set by [`TestScheduler::stop`].
+    stopped: bool,
     unparked: bool,
 }
 
